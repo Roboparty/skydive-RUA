@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: 2026 RoboParty
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Local single-episode transport for simulators in a different process."""
+
+import argparse
+import base64
+import hmac
+import io
+import json
+import os
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from PIL import Image
+
+from . import Control, Policy, Profile, VisionChat
+
+
+def parsed_profile(data):
+    fields = {**data}
+    for k in ("cameras", "clickable"):
+        fields[k] = tuple(fields.get(k, ()))
+    fields["controls"] = tuple(Control(**item) for item in fields.get("controls", ()))
+    return Profile(**fields)
+
+
+def decode_image(data):
+    with Image.open(
+        io.BytesIO(base64.b64decode(data, validate=True)), formats=["JPEG", "PNG"]
+    ) as im:
+        if im.width * im.height > 8294400:
+            raise ValueError("too many pixels")
+        return im.convert("RGB")
+
+
+def serve(policy, key, port=0):
+    if len(key) < 32 or not key.isascii():
+        raise ValueError("RUA_TOKEN must have >=32 ASCII characters")
+
+    def handle(op, req):
+        if req["episode"] != policy.run_id:
+            raise ValueError("wrong session")
+        if op == "observe":
+            if set(req["images"]) != set(policy.profile.cameras):
+                raise ValueError("camera mismatch")
+            if type(req["captured"]) not in (float, int):
+                raise ValueError("expected host monotonic time")
+            return policy.submit(
+                req["seq"],
+                {k: decode_image(v) for k, v in req["images"].items()},
+                req.get("status", ""),
+                captured=req["captured"],
+            )
+        if op == "action":
+            a = policy.poll()
+            return a.wire(time.monotonic()) if a else None
+        if op == "valid":
+            return policy.valid(req["id"])
+        if op == "ack":
+            return policy.feedback(req["id"], req["result"], req.get("detail", ""))
+        if op == "status":
+            with policy.lock:
+                return {
+                    "phase": policy.phase,
+                    "epoch": policy.epoch,
+                    "frame": policy.last_seq,
+                    "stopped": policy.stop_event.is_set(),
+                }
+        if op == "hint":
+            policy.hint(req["text"])
+            return True
+        if op == "steer":
+            policy.steer(req["text"])
+            return True
+        if op in ("stop", "pause", "resume"):
+            getattr(policy, op)()
+            return True
+        raise ValueError("unknown operation")
+
+    class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(4)
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, payload):
+            body = json.dumps(payload, allow_nan=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            auth = self.headers.get("Authorization", "")
+            if (
+                self.headers.get("Origin")
+                or not auth.isascii()
+                or not hmac.compare_digest(auth, "Bearer " + key)
+            ):
+                return self.reply(403, {"error": "forbidden"})
+            if not self.path.startswith("/v1/"):
+                return self.reply(404, {})
+            try:
+                n = int(self.headers["Content-Length"])
+                if not 0 < n <= 16000000:
+                    raise ValueError("payload")
+                req = json.loads(self.rfile.read(n))
+                value = handle(self.path[4:], req)
+            except (
+                KeyError,
+                TypeError,
+                ValueError,
+                AttributeError,
+                OSError,
+                OverflowError,
+                Image.DecompressionBombError,
+            ):
+                return self.reply(400, {"error": "invalid request or receipt"})
+            self.reply(200, {"result": value})
+
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+
+
+def main():
+    import threading
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("profile", type=Path)
+    ap.add_argument("--goal", required=True)
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--provider", choices=["vision"], required=True)
+    args = ap.parse_args()
+    with (
+        Policy(
+            parsed_profile(json.loads(args.profile.read_text(encoding="utf-8-sig"))),
+            VisionChat(),
+        ) as pi,
+        serve(pi, os.environ["RUA_TOKEN"], args.port) as server,
+    ):
+        run = pi.reset(args.goal)
+        print(
+            json.dumps(
+                {
+                    "port": server.server_port,
+                    "episode": run,
+                    "host_monotonic": time.monotonic(),
+                }
+            ),
+            flush=True,
+        )
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            pi.stop_event.wait()
+        finally:
+            server.shutdown()
+            t.join()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "rua-policy"
+version = "0.2.0"
+readme = "README.md"
+license = "GPL-3.0-only"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+authors = [{name = "RoboParty"}]
+description = "Asynchronous camera-to-action policy with acknowledged execution"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26","Pillow>=10.1"]
+[project.optional-dependencies]
+demo = ["mujoco==3.3.7"]
+[tool.setuptools]
+packages = ["rua"]
+
+[project.urls]
+Repository = "https://github.com/Roboparty/skydive-RUA"

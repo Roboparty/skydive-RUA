@@ -1,0 +1,42 @@
+{
+  "cameras": [
+    "overhead",
+    "side"
+  ],
+  "controls": [
+    {
+      "name": "down",
+      "label": "DOWN   /   lower Z"
+    },
+    {
+      "name": "up",
+      "label": "UP   /   raise Z"
+    },
+    {
+      "name": "left",
+      "label": "X -   10 mm"
+    },
+    {
+      "name": "right",
+      "label": "X +   10 mm"
+    },
+    {
+      "name": "away",
+      "label": "Y +   10 mm"
+    },
+    {
+      "name": "near",
+      "label": "Y -   10 mm"
+    }
+  ],
+  "help": "The small black tool with a white rim is the robot tip. Top view is fixed, +X right and +Y up. Click an exact position in the overhead view to move horizontally to that position. This does not lower the tip. DOWN moves vertically down, UP lifts. Horizontal travel is rejected until raised. A click is just one primitive. Trust contact only in executor receipts. No macros.",
+  "clickable": [
+    "overhead"
+  ],
+  "max_age": 1.8,
+  "action_timeout": 4,
+  "inference_timeout": 6.0,
+  "max_actions": 80,
+  "max_reconnects": 2,
+  "patch_threshold": null
+}
