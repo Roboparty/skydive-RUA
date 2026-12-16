@@ -261,3 +261,36 @@ Designed for compact flat surfaces like block tops. A visible patch can be biase
 * For pushing, call `scene.push(depth, rgb, tick)` to fit a red T and a stationary gray pad. Only plan with a recent `scene.fresh` tick, a visible piece and a known pad. `push_plan` uses position and wrapped heading error to choose an offset contact. Reobserve after each push. This heuristic does not guarantee convergence.
 
 These are task-specific simulation helpers. They use a known tabletop calibration, limited camera regions and target geometry. They do not enable new robot actions by default. For the X5 experiment the model chose a high-level action and the simulator adapter performed the local trajectory. The independent [Skydive-Research reference algorithms](https://github.com/leezhuuuuu/Skydive-Research/blob/3bf7737aed07f5311fb63a82eecd0b18ce322088/docs/04-clean-room-replication/reference-algorithms.md) informed the freshness checks. The tracking and control code here is independent of that desktop design.
+
+### Model-composed primitive batches
+
+[Composer](examples/composer.py) is an opt-in streaming simulation adapter. The same [primitive interpreter](examples/primitives.py) is used for every goal. There is no task dispatcher or automatic sequence. The old single-action API remains available separately.
+
+```python
+from examples.composer import Composer, profile
+from examples.primitives import Program
+from examples.object_memory import Scene
+from rua import Policy
+
+backend = Composer(use_codex_login=True)
+policy = Policy(profile(), backend, lookahead=False, settle_seconds=0.02)
+scene = Scene(K, camera_to_world, table_z, auto_reference=False)
+# After reset, observations, and a valid run action from policy.poll()
+program = Program(backend.claim(action))
+```
+
+The model emits a JSON object with action `run` and an array `ops`. At most 16 primitives and 512 characters are accepted. Operation names and integer operands are checked before execution. No code evaluation is used.
+
+| Group | Operations | Meaning |
+|---|---|---|
+| Arm | left, right, down, cw, ccw, home | Select arm, point down, twist, or return |
+| Position | xy, pixel, z | Absolute table XY in mm, head image point, or absolute height in mm |
+| Jaw and timing | open, close, wait | Change jaw state or wait 1–100 ticks |
+| Memory | remember, match | Store an observed ID and select a later matching track |
+| Motion | lead, cross, follow | Move to a predicted line crossing, wait and latch velocity, or execute one synchronized XYZ and jaw segment |
+
+Supply calibrated 640 × 480 RGB-D observations to the scene tracker. Report visible IDs, measured control state and any visual poses to the model. The example's tracking model still assumes a tabletop and uses specialized visual features for the T and pad. It does not perform general object recognition.
+
+The simulator owns the low-level adapter. Call `program.step(servo, scene, state, tick, kin)` once per tick before consuming the next setpoint. The adapter supplies a selected side, command dictionary, remaining setpoints and a start method. The kin module supplies measured pose, IK, FK, table height and pixel projection. Check the policy lease, tracking error, workspace and collision constraints independently on every tick. On rejection, cancellation, timeout, disconnect or motion error, discard the unexecuted suffix, stop the simulator motion and send exactly one feedback receipt. Return completed only after the last setpoint has been acknowledged. Do not resume a previous batch on a new connection.
+
+Follow interpolates only the requested height and jaw opening while moving at the selected velocity. A cross latch lasts at most 60 ticks. Match and cross have bounded waits. No automatic grasp, lift, push strategy or home action is appended. Validate all platform-specific constraints before use. This example has only been exercised in simulation.

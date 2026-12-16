@@ -15,7 +15,8 @@ def unit(a):
 
 
 class Scene:
-    def __init__(self, K, pose, table):
+    def __init__(self, K, pose, table, *, auto_reference=True):
+        self.auto_reference = auto_reference
         v, u = np.indices((480, 640), dtype=np.float32)
         self.rays = (
             np.stack(
@@ -34,17 +35,22 @@ class Scene:
         self.piece = None
         self.fresh = -1
         self.history_tick = None
+        self.catalog = {}
+        self.selected = None
+        self.velocity = None
+        self.motion = None
+        self.match_tick = -1
 
     def predict(self, tick, horizon, max_age=6):
         """Predict in simulation ticks, refusing to extrapolate stale observations."""
         if (
             self.match is None
-            or not 0 <= tick - self.fresh <= max_age
+            or not 0 <= tick - self.match_tick <= max_age
             or not 0 <= horizon <= 32
         ):
             return None
         return np.array(self.match["xy"]) + np.array(self.match["vel"]) * (
-            tick - self.fresh + horizon
+            tick - self.match_tick + horizon
         )
 
     def components(self, mask, minimum):
@@ -103,7 +109,20 @@ class Scene:
             tr.update(xy=xy, t=t, h=height, area=area)
             used.add(key)
         self.tracks = {k: v for k, v in self.tracks.items() if t - v["t"] <= 18}
-        if self.ref is None and used:
+        for key in used:
+            tr = self.tracks[key]
+            if key not in self.catalog and len(self.catalog) < 256:
+                self.catalog[key] = (
+                    key,
+                    tr["desc"].copy(),
+                    tr["area"],
+                    tr["h"],
+                    float(tr["xy"][0]),
+                )
+        if self.selected in used:
+            tr = self.tracks[self.selected]
+            self.motion = (tr["xy"].copy(), tr["vel"].copy(), t)
+        if self.ref is None and used and self.auto_reference:
             key = max(used, key=lambda k: self.tracks[k]["area"])
             tr = self.tracks[key]
             self.ref = (key, tr["desc"].copy(), tr["area"], tr["h"], float(tr["xy"][0]))
@@ -113,18 +132,26 @@ class Scene:
         proposals = []
         for key in used:
             tr = self.tracks[key]
-            if key == k0 or tr["first"] <= 8 or tr["count"] < 3:
+            if (
+                key == k0
+                or (tr["first"] <= 8 if self.auto_reference else key <= k0)
+                or tr["count"] < 3
+            ):
                 continue
             score = (
                 float(tr["desc"] @ ref)
                 - 0.17 * abs(np.log(tr["area"] / area))
                 - 4 * abs(tr["h"] - height)
             )
-            if (
-                score > 0.51
-                and 0.001 < tr["vel"][0] < 0.009
-                and abs(tr["vel"][1]) < 0.002
-            ):
+            if self.auto_reference:
+                acceptable = (
+                    score > 0.51
+                    and 0.001 < tr["vel"][0] < 0.009
+                    and abs(tr["vel"][1]) < 0.002
+                )
+            else:
+                acceptable = score > 0.66 and 0.001 < np.linalg.norm(tr["vel"]) < 0.009
+            if acceptable:
                 proposals.append((score, key))
         proposals.sort(reverse=True)
         if proposals and (
@@ -132,7 +159,11 @@ class Scene:
         ):
             score, key = proposals[0]
             tr = self.tracks[key]
-            if self.match is None or self.match["id"] == key or t - self.fresh > 20:
+            if (
+                self.match is None
+                or self.match["id"] == key
+                or t - self.match_tick > 20
+            ):
                 self.match = {
                     "id": key,
                     "xy": tr["xy"].tolist(),
@@ -141,6 +172,7 @@ class Scene:
                     "h": tr["h"],
                 }
                 self.fresh = t
+                self.match_tick = t
         return self.match
 
     def fit_t(self, j, i, z):
