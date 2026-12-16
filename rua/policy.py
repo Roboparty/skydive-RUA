@@ -262,6 +262,7 @@ class Policy:
                 self.active
                 and not self.paused
                 and not self.stop_event.is_set()
+                and not self.backend.interrupt.is_set()
                 and not self.backend.dead.is_set()
                 and now - self.began < self.profile.action_timeout
                 and self.latest
@@ -352,6 +353,7 @@ class Policy:
         seen = -1
         revision = -1
         waiting = None
+        panels = collections.OrderedDict()
         frame_no = 0
         last_draw = 0.0
         last_source = -1
@@ -360,6 +362,8 @@ class Policy:
         failures = 0
         hint = ""
         while not self.stop_event.is_set():
+            if link.interrupt.is_set():
+                return
             if revision != self.steering or link.dead.is_set():
                 with self.lock:
                     if revision == self.steering:
@@ -468,8 +472,12 @@ class Policy:
                     or self.stop_event.is_set()
                 ):
                     continue
-                link.show(frame_no, image)
+                link.present(frame_no, image, phase)
                 current = (obs, image, zones, frame_no)
+                if link.streaming:
+                    panels[frame_no] = current
+                    while len(panels) > 8:
+                        panels.popitem(last=False)
                 self.log(
                     "panel", no=frame_no, tick=obs.seq, phase=phase, epoch=self.epoch
                 )
@@ -503,9 +511,17 @@ class Policy:
                 and now - settle > 0.16
                 and link.last_encoded >= phase_frame
             ):
+                # Anchor clicks to a frame handed to RTP, not a newer unsent observation.
+                delivered = panels.get(link.last_encoded) if link.streaming else current
+                if delivered is None:
+                    self.stop_event.wait(0.01)
+                    continue
                 sent = True
-                anchor, pic, buttons, packet = current
+                anchor, pic, buttons, packet = delivered
                 text = f"READY {self.ticket}. Latest receipt: {prev}. Check the current images. Choose one click for your goal."
+                if link.streaming and (failures or self.correction):
+                    text += " Active instruction: " + (self.correction or self.goal)
+                    text += " Recent feedback: " + str(list(self.history)[-5:])
                 if not link.streaming:
                     text += " Previous receipts: " + str(list(self.history))
                 if not link.streaming and hint:
@@ -532,6 +548,13 @@ class Policy:
                 waiting = None
                 prior = ""
                 failures += 1
+                if (
+                    link.streaming
+                    and failures == 2
+                    and reconnects < self.profile.max_reconnects
+                ):
+                    self.log("reconnect", reason="no response to two invitations")
+                    link.dead.set()
                 if failures >= 4:
                     self.log("limit", why="idle")
                     return

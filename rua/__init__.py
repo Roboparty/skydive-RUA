@@ -3,6 +3,7 @@
 
 from .policy import Policy
 from .providers import Backend, Click, VisionChat
+from .skydive import Skydive
 from .types import Action, Control, Observation, Plane, Profile
 
 __all__ = [
@@ -14,5 +15,6 @@ __all__ = [
     "Plane",
     "Policy",
     "Profile",
+    "Skydive",
     "VisionChat",
 ]

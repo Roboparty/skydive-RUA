@@ -2,6 +2,19 @@
 
 [Overview](README.md) · [中文说明](docs/zh.md) · [Replay](docs/pads.mp4)
 
+## Live service
+
+Install with `python -m pip install -e ".[live]"` from an activated environment in the checkout. Run `rua setup` to fetch the matching ruad executable from this project's GitHub release and verify its SHA-256. Run `rua doctor` to check the worker and encoder offline. A previously downloaded binary can be supplied with `rua setup --file PATH`. See [building from source](docs/transport.md#source-and-builds) for alternatives.
+
+```sh
+rua skydive --use-codex-login --seed 23 --order red,blue --record
+rua skydive --use-codex-login --seed 77 --order red,blue --retarget yellow,green
+```
+
+Skydive is an external, undocumented service. This independent client requires authorized access and uses account quota. Review applicable terms first. With `--use-codex-login`, [Python](rua/signaling.py) reads the existing file-based login under CODEX_HOME or the default Codex home. It never changes or refreshes the file. Without that flag, the connector requires an explicitly supplied RUA_ACCESS_TOKEN and optionally RUA_ACCOUNT_ID. Do not put credentials in a prompt, a repository or an issue.
+
+Signaling uses a fixed HTTPS destination on chatgpt.com, with no redirects. The media worker receives the session description and panels via private pipes. The remote service receives rendered RGB views, text instructions, state and action feedback. The worker sends silence on its audio track. There is no desktop capture, keyboard control or microphone input. A loopback server keeps the simulator API local. Using an online backend still transmits observations to that backend. Avoid private imagery and model inputs that you cannot share.
+
 ## Local simulation
 
 Use Python 3.10+ and an isolated virtual environment. The example requires an OpenGL context for offscreen rendering. In a checkout, activate the environment and run the commands below. The core library can also be installed with `python -m pip install -e .` without MuJoCo.
@@ -59,10 +72,10 @@ The [stage implementation](examples/pads.py) shows the complete execution loop. 
 
 ### Local HTTP transport
 
-The optional [local server](rua/serve.py) hosts one episode and uses the configured vision endpoint. Provide a random ASCII secret of at least 32 characters through `RUA_TOKEN` on the server and caller. Both must share a monotonic clock.
+The [local server](rua/serve.py) hosts one active episode at a time with either Skydive or VisionChat. Provide a random ASCII secret of at least 32 characters through `RUA_TOKEN` on the server and caller. Both must share a monotonic clock.
 
 ```sh
-python -m rua.serve examples/stage.json --goal "Press red, then lift" --provider vision
+rua serve examples/stage.json --goal "Press red, then lift" --provider skydive --use-codex-login --persistent
 ```
 
 Use the printed loopback port and episode ID. POST JSON to `/v1/<operation>` with the `episode` field and an `Authorization: Bearer <token>` header. Keep the listener on loopback. Treat communication loss as a reason to halt the simulated executor.
@@ -73,6 +86,7 @@ Use the printed loopback port and episode ID. POST JSON to `/v1/<operation>` wit
 | `action` | A single action or null |
 | `valid` | Supply `id` to check the active action |
 | `ack` | `id`, `result`, optional `detail` |
-| `status` | Current phase, epoch, frame and stop state |
+| `status` | Backend, connection, phase, epoch, frame, latest media index, action count, last receipt and stop state |
+| `reset` | With `--persistent`, pass the current episode ID and a new `goal` after completion or stop. Use the returned episode ID on all subsequent requests. |
 | `steer`, `hint` | Updated instruction in `text` |
 | `pause`, `resume`, `stop` | No additional fields |

@@ -15,8 +15,6 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 
-from PIL import Image
-
 
 @dataclass(frozen=True)
 class Click:
@@ -59,6 +57,9 @@ class Backend:
             self.events.put_nowait(click)
         except queue.Full:
             self.log("input_overflow")
+
+    def present(self, frame, im, phase):
+        self.show(frame, im)
 
     def show(self, frame, im):
         self.last_encoded = frame

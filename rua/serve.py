@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 RoboParty
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""Local single-episode transport for simulators in a different process."""
+"""Authenticated loopback transport for simulators in a different process."""
 
 import argparse
 import base64
@@ -9,13 +9,15 @@ import hmac
 import io
 import json
 import os
+import queue
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from PIL import Image
 
-from . import Control, Policy, Profile, VisionChat
+from . import Control, Policy, Profile, Skydive, VisionChat
 
 
 def parsed_profile(data):
@@ -35,13 +37,19 @@ def decode_image(data):
         return im.convert("RGB")
 
 
-def serve(policy, key, port=0):
+def serve(policy, key, port=0, *, persistent=False):
     if len(key) < 32 or not key.isascii():
         raise ValueError("RUA_TOKEN must have >=32 ASCII characters")
+
+    sequence = threading.Lock()
 
     def handle(op, req):
         if req["episode"] != policy.run_id:
             raise ValueError("wrong session")
+        if op == "reset" and persistent:
+            if not policy.stop_event.is_set():
+                raise ValueError("stop the previous episode before reset")
+            return policy.reset(req["goal"])
         if op == "observe":
             if set(req["images"]) != set(policy.profile.cameras):
                 raise ValueError("camera mismatch")
@@ -64,6 +72,11 @@ def serve(policy, key, port=0):
             with policy.lock:
                 return {
                     "phase": policy.phase,
+                    "backend": type(policy.backend).__name__,
+                    "connected": policy.connected.is_set(),
+                    "actions": policy.actions,
+                    "last_receipt": policy.previous,
+                    "media_frame": policy.backend.last_encoded,
                     "epoch": policy.epoch,
                     "frame": policy.last_seq,
                     "stopped": policy.stop_event.is_set(),
@@ -111,8 +124,10 @@ def serve(policy, key, port=0):
                 if not 0 < n <= 16000000:
                     raise ValueError("payload")
                 req = json.loads(self.rfile.read(n))
-                value = handle(self.path[4:], req)
+                with sequence:
+                    value = handle(self.path[4:], req)
             except (
+                queue.Full,
                 KeyError,
                 TypeError,
                 ValueError,
@@ -127,21 +142,34 @@ def serve(policy, key, port=0):
     return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
-def main():
-    import threading
+def main(argv=None):
 
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--use-codex-login",
+        action="store_true",
+        help="Use your existing Codex login for Skydive only",
+    )
     ap.add_argument("profile", type=Path)
     ap.add_argument("--goal", required=True)
     ap.add_argument("--port", type=int, default=0)
-    ap.add_argument("--provider", choices=["vision"], required=True)
-    args = ap.parse_args()
+    ap.add_argument("--provider", choices=["vision", "skydive"], required=True)
+    ap.add_argument(
+        "--persistent",
+        action="store_true",
+        help="accept reset after each finished episode",
+    )
+    args = ap.parse_args(argv)
     with (
         Policy(
             parsed_profile(json.loads(args.profile.read_text(encoding="utf-8-sig"))),
-            VisionChat(),
+            Skydive(use_codex_login=args.use_codex_login)
+            if args.provider == "skydive"
+            else VisionChat(),
         ) as pi,
-        serve(pi, os.environ["RUA_TOKEN"], args.port) as server,
+        serve(
+            pi, os.environ["RUA_TOKEN"], args.port, persistent=args.persistent
+        ) as server,
     ):
         run = pi.reset(args.goal)
         print(
@@ -157,7 +185,13 @@ def main():
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         try:
-            pi.stop_event.wait()
+            if args.persistent:
+                while t.is_alive():
+                    t.join(1)
+            else:
+                pi.stop_event.wait()
+        except KeyboardInterrupt:
+            pi.stop()
         finally:
             server.shutdown()
             t.join()

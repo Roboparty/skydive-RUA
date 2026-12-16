@@ -6,8 +6,9 @@ param(
  [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Name = ('demo-' + [Guid]::NewGuid().ToString('N').Substring(0,10)),
  [ValidatePattern('^(red|green|blue|yellow)(,(red|green|blue|yellow))*$')][string]$Order = 'blue,yellow,red,green,red,blue',
  [int]$Seed = 91,
- [ValidateSet('local','vision')][string]$Provider = 'local',
+ [ValidateSet('local','vision','skydive')][string]$Provider = 'local',
  [switch]$Record,
+ [switch]$UseCodexLogin,
  [ValidatePattern('^(red|green|blue|yellow)(,(red|green|blue|yellow))*$')][string]$Retarget
 )
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,7 @@ $Python=(Resolve-Path -LiteralPath $Python).Path
 $dest=Join-Path $PSScriptRoot "runs\$Name"
 if(Test-Path -LiteralPath $dest){throw 'Choose a new name. Existing runs are immutable.'}
 $opts=@('--headless',('"' + $Python + '"'),'-X','utf8','-u','-m','examples.pads','--name',$Name,'--seed',$Seed,'--order',$Order,'--provider',$Provider,'--patch-threshold','0.16','--limit','72')
+if($UseCodexLogin){$opts+='--use-codex-login'}
 if($Record){$opts+='--record'}
 if($Retarget){$opts+=@('--retarget',$Retarget)}
 Write-Output "Output $dest"

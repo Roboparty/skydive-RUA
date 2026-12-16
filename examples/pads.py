@@ -13,7 +13,8 @@ import mujoco as mj
 import numpy as np
 from PIL import Image
 
-from rua import Control, Plane, Policy, Profile, VisionChat
+from rua import Control, Plane, Policy, Profile, Skydive, VisionChat
+
 from .color import ColorBackend
 
 PROFILE = Profile(
@@ -256,7 +257,12 @@ def main(args):
     judge = Judge(m, revised or required)
     from dataclasses import replace
 
-    backend = ColorBackend() if args.provider == "local" else VisionChat()
+    backend = (
+        Skydive(use_codex_login=args.use_codex_login)
+        if args.provider == "skydive"
+        else {"local": ColorBackend, "vision": VisionChat}[args.provider]()
+    )
+    print(f"Backend: {type(backend).__name__} | run: {args.name}", flush=True)
     pi = Policy(
         replace(PROFILE, patch_threshold=args.patch_threshold),
         backend=backend,
@@ -289,7 +295,17 @@ def main(args):
     done = False
     try:
         if not pi.connected.is_set():
-            raise RuntimeError("no connection")
+            logs = [
+                json.loads(s)
+                for s in (folder / "events.jsonl")
+                .read_text(encoding="utf8")
+                .splitlines()
+            ]
+            error = next(
+                (e["message"] for e in reversed(logs) if e["event"] == "error"),
+                "No session. Check network, account access and events.jsonl.",
+            )
+            raise RuntimeError(error)
         while not pi.stop_event.is_set() and (time.monotonic() - t0) < args.limit:
             if (folder / "STOP").exists():
                 pi.stop()
@@ -327,6 +343,7 @@ def main(args):
     )
     result = {
         "goal": task,
+        "provider": args.provider,
         "correction": correction,
         "changed": changed,
         "stopped_actions": stage.stop_count,
@@ -354,13 +371,20 @@ def main(args):
         raise SystemExit(1)
 
 
-if __name__ == "__main__":
+def cli(argv=None):
     ap = argparse.ArgumentParser()
+    ap.add_argument(
+        "--use-codex-login",
+        action="store_true",
+        help="Use your existing Codex login for Skydive only",
+    )
     ap.add_argument("--name", default="pad-" + uuid.uuid4().hex[:10])
     ap.add_argument("--order", default="red,blue")
     ap.add_argument("--seed", type=int, default=23)
     ap.add_argument("--preview")
-    ap.add_argument("--provider", default="local", choices=["local", "vision"])
+    ap.add_argument(
+        "--provider", default="local", choices=["local", "vision", "skydive"]
+    )
     ap.add_argument(
         "--record",
         action="store_true",
@@ -369,4 +393,8 @@ if __name__ == "__main__":
     ap.add_argument("--retarget", help="replace instruction mid-motion")
     ap.add_argument("--patch-threshold", type=float)
     ap.add_argument("--limit", type=float, default=85)
-    main(ap.parse_args())
+    main(ap.parse_args(argv))
+
+
+if __name__ == "__main__":
+    cli()

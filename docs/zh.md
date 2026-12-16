@@ -1,32 +1,33 @@
-# skydive-RUA 中文说明
+# skydive-RUA 0.3
 
-RUA 让视觉策略在仿真器持续运行时选择下一步动作。控制器执行动作时，相机继续提交新画面。每次只领取一个动作，执行器返回回执后，策略等待新观测再继续。任务是否完成由独立的物理判定器检查。
+RUA 把仿真器相机画面持续发给视觉策略。Go 编写的 ruad 负责 WebRTC、视频传输和数据通道。Python 负责会话、动作检查、取消和执行回执。在线模式调用外部 Skydive 模型，无需 Freefall 客户端。离线模式使用本地颜色检测。
 
-[演示视频](pads.mp4) · [英文首页](../README.md) · [接口和运行说明](../USAGE.md)
+[在线实测回放](skydive.mp4) · [中途改指令](steer.mp4) · [架构与失败记录](transport.md) · [接口文档](../USAGE.md)
 
-## 本地运行
+## 安装
 
-在项目根目录使用 Python 3.10 或更高版本。MuJoCo 离屏渲染需要可用的 OpenGL 环境。建议使用虚拟环境。
+在虚拟环境中进入仓库根目录。需要 Python 3.10 及以上版本和可用的 OpenGL 环境。
 
 ```sh
-python -m pip install -e ".[demo]"
-python -m examples.pads --name first --seed 23 --order red,blue --record
-python -m examples.pads --seed 77 --order red,blue --retarget yellow,green
-python -m examples.report runs
+python -m pip install -e ".[live]"
+rua setup
+rua doctor
 ```
 
-第一局按红、蓝的顺序按键并抬起。第二局在第一次移动期间改成黄、绿。默认控制器通过颜色阈值寻找按钮，只适用于这个示例。它不需要账号，也不会向外部模型发送图片。
+安装命令按平台下载和校验本仓库发布的 ruad。Windows x64 已实测。Linux x64 已交叉编译，未实测。也可以在 service 目录自行编译，设置 RUA_DAEMON 指向可信程序的绝对路径。
 
-查看 `runs/first/result.json`。其中 `passed` 表示按键顺序与最终姿态通过物理检查，`finished_by_model` 表示收到后端的结束指令并完成确认。完整通过需要两项都为真。重复运行时更换名称，或省略 `--name` 自动生成。
+## 选择后端
 
-每局会记录任务、动作、计时和结果。加 `--record` 才保存相机图与决策画面。装有支持 libx264 的 FFmpeg 时，运行 `python -m examples.replay first` 可导出回放。在当局目录新建空文件 `STOP` 可以请求停止。
+```sh
+rua local --seed 23 --order red,blue
+rua skydive --use-codex-login --seed 23 --order red,blue --record
+rua skydive --use-codex-login --seed 77 --order red,blue --retarget yellow,green
+rua vision --seed 23 --order red,blue
+```
 
-## 接入视觉模型
+- local 可以离线跑通任务。skydive 使用实时会话。vision 需要自行配置 VISION_BASE_URL、VISION_MODEL 以及按需提供的 VISION_API_KEY。在线失败时不会切换到颜色检测。
+- Skydive 接口未公开文档，可能变更。仅在账号获准访问且符合服务条款时使用。显式指定 `--use-codex-login` 后，Python 从本机 Codex 登录文件读取现有会话，只向固定的 ChatGPT HTTPS 地址提交信令，不刷新或改写登录文件。会消耗账号额度。不要把密钥写进指令。
+- 在线模式会发送合成相机面板、任务、状态和回执。服务不采集桌面和麦克风。每局在 runs 目录记录指令、动作、时间和结果。加 `--record` 才额外保存相机和决策画面。创建当局目录下的 STOP 文件可请求终止。
+- `rua serve` 提供本机 HTTP 接口。设置随机的 RUA_TOKEN 并用 `--persistent` 可以连续运行多局。具体请求格式见[服务文档](../USAGE.md#local-http-transport)。
 
-显式选择 `--provider vision` 才会调用配置的图像对话服务。环境变量为 `VISION_BASE_URL`、`VISION_MODEL` 和按需设置的 `VISION_API_KEY`。面板画面、任务、状态和回执会发送到所选服务。连续视频后端可按 [Backend 接口](../rua/providers.py) 实现。
-
-早期 RP1 仿真实验使用 Skydive 和专用全身控制器。公开版提供通用策略、视觉接口和可独立运行的 MuJoCo 按键任务。原在线服务适配器、RP1 专用控制程序、内部评测和资产未随仓库发布。以上示例仅验证仿真流程。
-
-## 许可
-
-采用 [GNU GPL 第 3 版](../LICENSE)，标识为 `GPL-3.0-only`。外部依赖见[第三方说明](../THIRD_PARTY_NOTICES.md)。
+早期 RP1 控制器、私有资产与裁判不在公开仓库。上述回放均为仿真。采用 [GPL-3.0-only](../LICENSE)，第三方许可见[说明](../THIRD_PARTY_NOTICES.md)。
