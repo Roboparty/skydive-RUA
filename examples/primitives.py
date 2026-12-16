@@ -92,7 +92,9 @@ def follow_samples(start, velocity, height, ticks, gap, desired):
 
 
 class Program:
-    def __init__(self, ops):
+    def __init__(self, ops, *, optimize_parameters=False):
+        self.optimize_parameters = optimize_parameters
+        self.revisions = []
         self.ops = validate(ops)
         self.index = 0
         self.current = None
@@ -116,7 +118,19 @@ class Program:
             return False
         if self.index == len(self.ops):
             return True
-        row = self.ops[self.index]
+        original = self.ops[self.index]
+        if self.start is None:
+            row = original
+            if self.optimize_parameters:
+                from .physics import checked, optimize
+
+                candidate = optimize(
+                    original, self.ops[self.index + 1 :], s, scene, state, t, kin
+                )
+                row = validate([checked(original, candidate)])[0]
+            self.revisions.append((t, original, row))
+        else:
+            row = self.current
         op, *args = row
         if self.start is None:
             self.start = t
@@ -144,6 +158,7 @@ class Program:
                 if t - self.start > 490:
                     raise ValueError("no confident visible match")
                 return False
+            scene.target_height = m["h"] * 1000
             scene.selected = m["id"]
             scene.velocity = None
             scene.motion = (np.array(m["xy"]), np.array(m["vel"]), scene.match_tick)

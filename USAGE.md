@@ -294,3 +294,20 @@ Supply calibrated 640 × 480 RGB-D observations to the scene tracker. Report vis
 The simulator owns the low-level adapter. Call `program.step(servo, scene, state, tick, kin)` once per tick before consuming the next setpoint. The adapter supplies a selected side, command dictionary, remaining setpoints and a start method. The kin module supplies measured pose, IK, FK, table height and pixel projection. Check the policy lease, tracking error, workspace and collision constraints independently on every tick. On rejection, cancellation, timeout, disconnect or motion error, discard the unexecuted suffix, stop the simulator motion and send exactly one feedback receipt. Return completed only after the last setpoint has been acknowledged. Do not resume a previous batch on a new connection.
 
 Follow interpolates only the requested height and jaw opening while moving at the selected velocity. A cross latch lasts at most 60 ticks. Match and cross have bounded waits. No automatic grasp, lift, push strategy or home action is appended. Validate all platform-specific constraints before use. This example has only been exercised in simulation.
+
+### Optional numerical refinement
+
+Use `Program(backend.claim(action), optimize_parameters=True)` with the [primitive executor](examples/primitives.py) to opt in. Keep the default off for a control run. The same batch format, topic-independent interpreter and action limits apply. Each attempted operation adds a `(tick, original, proposed)` entry to `program.revisions`. Compare that log with the submitted prefix and the executor receipts to distinguish proposals from completed motions.
+
+The [optimizer](examples/physics.py) ranks a bounded set of candidate values using the measured tool pose, jaw state, RGB-D surface height, target velocity, planar pose error and IK feasibility. It has no access to task names or evaluator state. It can adjust only these fields.
+
+| Primitive | Adjustable parameters | Constraints |
+|---|---|---|
+| xy | planar endpoint | local line of action, direction, reach and displacement |
+| z | downward height | measured surface, jaw clearance and deviation from request |
+| lead | crossing X | arrival time, reach and downstream travel |
+| follow | height and ticks | velocity, approach depth and closure time |
+
+Jaw commands, arm choice, object IDs, all other operations and ordering stay fixed. The optimizer runs at operation start. When no useful feasible position is found the original command still has to pass normal execution checks. An error stops the batch. The local contact model is a heuristic calibrated for this simulated gripper. It does not simulate forces or certify a safe trajectory. A selected arm can still be unable to reach the object in time.
+
+To evaluate a change, compare independent live requests and separately replay previously recorded model programs with their original release ticks. Report blocked or delayed operations and unsuccessful trials. A replay cannot establish live policy success.

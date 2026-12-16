@@ -40,6 +40,8 @@ class Scene:
         self.velocity = None
         self.motion = None
         self.match_tick = -1
+        self.target_height = 0.0
+        self.surface_mm = 0.0
 
     def predict(self, tick, horizon, max_age=6):
         """Predict in simulation ticks, refusing to extrapolate stale observations."""
@@ -226,6 +228,7 @@ class Scene:
                 if col == "piece":
                     self.fresh = t
                     self.piece = fit
+                    self.surface_mm = float(np.median(h[j, i]) * 1000)
                 else:
                     self.pad = fit
                 break
