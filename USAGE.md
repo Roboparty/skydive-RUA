@@ -231,3 +231,23 @@ estimate = tracks[side].update(wrist_rgb, height_mm, gap, completed)
 ```
 
 After closure the tracker compares four textured patches between the fingers at several scales. Offsets are camera-relative pixels. Stable appearance during upward travel with a residual jaw gap suggests a held object. Repeated changes or a collapsed gap can indicate an empty grasp or slip. Low texture and occlusion can leave the estimate uncertain. The travel proxy assumes no slip and cannot certify a task. Use fresh frames after gripper changes and invalidate predictions on suspected loss.
+
+### Optional RGB-D surface tracking
+
+[Depth servo example](examples/depth_servo.py) uses the same optional OpenCV dependency as the wrist tracker. It consumes optical-axis depth in metres, a 3 × 3 intrinsic matrix and a 4 × 4 OpenCV camera-to-world transform. A model-selected image location first gives an approximate XY point on a known horizontal table. The estimator searches around that point for a compact horizontal patch. It has no access to object labels or reward signals.
+
+```python
+from examples.depth_servo import VisualServo, locate
+
+# Start a new tracker for each horizontal command, with XY in metres.
+track = VisualServo(hint_xy, mode="loop")
+track.update(locate(depth, hint_xy, K, camera_to_world, table_z))
+initial = track.goal.copy()
+# Plan towards initial. On each fresh observation during this motion:
+status = track.update(locate(new_depth, hint_xy, K, camera_to_world, table_z))
+offset = track.correction(initial, previous_setpoint_xy, measured_xy)
+```
+
+Apply the offset to the original path sample, never cumulatively. Solve IK and validate workspace, joint increments, Cartesian increments and tracking error before sending the result. The example uses a 17 mm search acceptance distance, a 1 mm per-update estimate limit and a 4 mm correction cap. These are simulation settings. With no initial detection the hint remains unchanged. When visibility is lost after a lock, the filter retains its last accepted estimate. Use `snap` for a single initial estimate without ongoing corrections.
+
+Designed for compact flat surfaces like block tops. A visible patch can be biased by partial occlusion. The module does not handle general object pose, contact or slip. Measure wall-clock update rate separately from simulation steps.
