@@ -68,6 +68,36 @@ For a continuous transport, set `streaming = True`, update `last_encoded` when a
 3. When idle, claim one action with `poll()`. Check `valid(action.id)` every control tick and cancel if it becomes false. The simulator owns reachability checks, motion limits and stopping.
 4. Call `feedback(action.id, result, detail)` with `completed`, `failed`, `rejected` or `cancelled`. Acknowledge the finish command too. Keep the physical evaluator separate and close the policy when the episode ends.
 
+#### Dispatch between camera frames
+
+A camera callback that calls `poll()` only on arrival adds up to one camera interval of waiting on a regular stream. A single executor can wake on camera input, receipts and dispatchable decisions. Pass the same event to the camera producer and policy.
+
+```python
+from threading import Event
+from rua import Policy
+
+wake = Event()
+with Policy(profile, backend, lookahead=True, wakeup=wake) as policy:
+    policy.reset(goal)
+    while not policy.stop_event.is_set():
+        wake.wait(timeout=servo_period)
+        wake.clear()  # Clear before draining so concurrent arrivals stay visible.
+        drain_inputs(policy)  # Submit images and verify motion receipts.
+        if executor.idle:
+            action = policy.poll()
+            if action is not None:
+                if policy.valid(action.id):
+                    executor.start(action)
+                else:
+                    policy.feedback(action.id, "cancelled")
+        executor.tick(policy)  # Recheck valid(), stop on revocation, send feedback.
+    executor.stop()
+```
+
+This sketch assumes a nonblocking executor. Its producer enqueues input before setting `wake`. Keep servo timing independent of camera cadence. A signal can also mean cancellation or shutdown. Only `poll()` claims a command. A prediction stays buffered until a verified receipt releases it. If a claimed command cannot start, send a cancelled receipt. Stop any active motion on loop exit.
+
+For a separate process, use one outstanding `action` request with `wait_ms` while idle, on a connection separate from observations and receipts. A timeout returns null. Never block a servo tick on a network request. A streaming request that outlives its source image while new images keep arriving triggers a reconnect within the configured budget.
+
 The [stage implementation](examples/pads.py) shows the complete execution loop. This software is intended for simulation. It has not been validated for physical robot control.
 
 ### Direct actions
@@ -127,6 +157,25 @@ For other SDKs use `VisionCallback(predict)`. The callback receives the full tas
 
 Trace predictions using `parent` in invite and decision events. A forecast_check event with `buffered=true` means a reply arrived before feedback. Check dispatch and executor logs for actual use.
 
+### Relative travel feedback for lift tasks
+
+Use measured fingertip height at the completed close receipt. Start with an empty dictionary each episode. Pass an action name only once per successful receipt. This example uses integer millimetres and an upward Z axis.
+
+```python
+closed_at = {}
+
+def tip_status(side, z_mm, completed=None):
+    if completed == "close":
+        closed_at[side] = z_mm
+    elif completed == "open":
+        closed_at.pop(side, None)
+    if side not in closed_at:
+        return ""
+    return f" | tip dZ {z_mm - closed_at[side]:+d} mm"
+```
+
+Append this to the observation status within its 120-character limit. Explain in the profile that this measures fingertip travel since closing. Ask the model to check the grasp visually and allow for slip within operating limits. The object may move less than the fingers or remain on the table. Keep evaluator measurements outside the policy.
+
 ### Local HTTP transport
 
 The [local server](rua/serve.py) hosts one active episode at a time with either Skydive or VisionChat. Provide a random ASCII secret of at least 32 characters through `RUA_TOKEN` on the server and caller. Both must share a monotonic clock.
@@ -140,7 +189,7 @@ Use the printed loopback port and episode ID. POST JSON to `/v1/<operation>` wit
 | Operation | Payload or result |
 | --- | --- |
 | `observe` | `seq`, `captured`, `images` keyed by camera with base64 JPEG or PNG, optional `status` |
-| `action` | A single action or null |
+| `action` | One action or null. Optional integer `wait_ms` from 0 to 1000, default 0. Other requests can run during the wait. |
 | `valid` | Supply `id` to check the active action |
 | `predict` | Enable `--lookahead`, then pass active `id` and an `expected` endpoint description |
 | `ack` | `id`, `result`, optional `detail` and `endpoint_ok` (default false) |

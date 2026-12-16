@@ -134,8 +134,16 @@ def serve(policy, key, port=0, *, persistent=False):
                 if not 0 < n <= 16000000:
                     raise ValueError("payload")
                 req = json.loads(self.rfile.read(n))
+                op = self.path[4:]
+                if op == "action" and "wait_ms" in req:
+                    ms = req["wait_ms"]
+                    if type(ms) is not int or not 0 <= ms <= 1000:
+                        raise ValueError("wait_ms outside 0..1000")
+                    # Keep observation, stop and receipt requests live during the wait.
+                    # handle() checks the episode again inside the sequence lock.
+                    policy.wait_ready(req["episode"], ms / 1000)
                 with sequence:
-                    value = handle(self.path[4:], req)
+                    value = handle(op, req)
             except (
                 queue.Full,
                 KeyError,

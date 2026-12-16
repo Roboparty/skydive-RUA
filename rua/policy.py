@@ -116,10 +116,13 @@ class Policy:
         record=False,
         lookahead=False,
         settle_seconds=0.16,
+        wakeup: threading.Event | None = None,
     ):
         if not 0 <= settle_seconds <= 2:
             raise ValueError("invalid settle interval")
         self.settle_seconds = settle_seconds
+        # Shared with the executor input loop. Signals are hints, poll() owns dispatch.
+        self.wakeup = wakeup
         self.lookahead = lookahead
         self.profile = profile
         self.backend = backend
@@ -127,6 +130,7 @@ class Policy:
         self.output = Path(output)
         self.record = record
         self.lock = threading.RLock()
+        self.dispatch_changed = threading.Condition(self.lock)
         self.thread = None
         self.phase = "CLOSED"
         self.log = None
@@ -213,6 +217,12 @@ class Policy:
             self.last_seq = seq
             return True
 
+    def _wake(self):
+        with self.dispatch_changed:
+            self.dispatch_changed.notify_all()
+        if self.wakeup is not None:
+            self.wakeup.set()
+
     def _invalidate(self, why):
         self.forecast = None
         if self.pending:
@@ -220,6 +230,7 @@ class Policy:
         self.pending = None
         if self.executing and not self.revoked:
             self.revoked = True
+            self._wake()
             self.log("cancel", id=self.executing.id, reason=why)
 
     def steer(self, correction):
@@ -280,6 +291,16 @@ class Policy:
             latest=self.last_seq,
         )
         return delta >= limit
+
+    def wait_ready(self, episode, timeout):
+        """Wait without claiming a command. Recheck the episode before polling."""
+        with self.dispatch_changed:
+            self.dispatch_changed.wait_for(
+                lambda: episode != self.run_id
+                or self.stop_event.is_set()
+                or (self.pending is not None and self.executing is None),
+                timeout,
+            )
 
     def poll(self):
         with self.lock:
@@ -405,8 +426,11 @@ class Policy:
                 revoked=self.revoked,
             )
             self.executing = None
+            if self.pending:
+                self._wake()
             if result == "completed" and a.name == "done" and not self.revoked:
                 self.stop_event.set()
+                self._wake()
             return True
 
     def _prompt(self):
@@ -476,6 +500,7 @@ class Policy:
             )
         finally:
             self.stop_event.set()
+            self._wake()
             self.connected.clear()
             with self.lock:
                 self.active = False
@@ -710,6 +735,17 @@ class Policy:
                     epoch=self.epoch,
                 )
                 link.ask(self.ticket, text, pic)
+            # A late streaming reply has no server-side ticket. Drop the session
+            # before inviting another command from an already expired source.
+            if (
+                waiting
+                and link.streaming
+                and now >= waiting["anchor"].captured + self.profile.max_age
+            ):
+                self.log("timeout", ticket=self.ticket, reason="expired source")
+                self.log("reconnect", reason="expired streaming request")
+                link.dead.set()
+                continue
             if phase == "READY" and now - settle > self.profile.inference_timeout:
                 self.log("timeout", ticket=self.ticket)
                 waiting = None
@@ -838,6 +874,8 @@ class Policy:
                     mm,
                 )
                 self.pending = a
+                if not self.executing:
+                    self._wake()
                 self.phase = "QUEUED"
                 self.log(
                     "decision",
@@ -869,6 +907,7 @@ class Policy:
                 return
             self._invalidate("user stop")
             self.stop_event.set()
+            self._wake()
             self.backend.interrupt.set()
 
     def close(self):

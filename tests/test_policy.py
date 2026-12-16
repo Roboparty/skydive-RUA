@@ -54,11 +54,13 @@ class Replay(Backend):
 
 
 class Tests(unittest.TestCase):
-    def start(self, backend=None, **opts):
+    def start(self, backend=None, *, wakeup=None, **opts):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         b = backend or Replay()
-        p = Policy(replace(PROFILE, **opts), backend=b, output=d.name)
+        p = Policy(
+            replace(PROFILE, **opts), backend=b, output=d.name, wakeup=wakeup
+        )
         self.addCleanup(p.close)
         p.reset("Lift once")
         self.assertTrue(p.connected.wait(1))
@@ -70,6 +72,20 @@ class Tests(unittest.TestCase):
         ticket = b.q.get(timeout=2)
         b.fire(ticket)
         return until(p.poll)
+
+    def test_wakeup_without_next_camera_frame(self):
+        wake = threading.Event()
+        p, b = self.start(wakeup=wake)
+        p.submit(1, img())
+        b.fire(b.q.get(timeout=2))
+        self.assertTrue(wake.wait(1))
+        wake.clear()
+        a = p.poll()
+        self.assertEqual(a.frame, 1)
+        self.assertIsNone(p.poll())
+        p.pause()
+        self.assertTrue(wake.is_set())
+        self.assertFalse(p.valid(a.id))
 
     def test_callback_model(self):
         from rua import VisionCallback
@@ -86,15 +102,19 @@ class Tests(unittest.TestCase):
         self.assertEqual(seen, [(p._prompt(), (1280, 720))])
 
     def test_verified_lookahead(self):
-        p, b = self.start()
+        wake = threading.Event()
+        p, b = self.start(wakeup=wake)
         p.lookahead = True
         first = self.action(p, b)
+        wake.clear()
         self.assertTrue(p.predict_next(first.id, "ending at z=80"))
         self.assertFalse(p.predict_next(first.id, "duplicate"))
         b.fire(b.q.get(timeout=2), 1000, 88)
         until(lambda: p.pending)
         self.assertIsNone(p.poll())
+        self.assertFalse(wake.is_set())
         p.feedback(first.id, "completed", endpoint_ok=True)
+        self.assertTrue(wake.is_set())
         self.assertEqual(p.poll().name, "lift")
 
     def test_cancel_buffered_forecast(self):
@@ -191,6 +211,22 @@ class Tests(unittest.TestCase):
         p.submit(2, img())
         self.assertFalse(p.valid(a.id))
 
+    def test_expired_stream_requires_new_epoch(self):
+        p, b = self.start(max_age=0.6, inference_timeout=5)
+        p.submit(1, img())
+        old = b.q.get(timeout=2)
+        epoch = p.epoch
+        time.sleep(0.15)
+        p.submit(2, img())
+        until(lambda: p.epoch > epoch and p.connected.is_set(), t=1)
+        # A frame captured on the same Windows clock tick as reconnect is barred.
+        until(lambda: time.monotonic() > p.barrier)
+        self.assertTrue(p.submit(3, img()))
+        fresh = b.q.get(timeout=2)
+        b.fire(old, epoch=epoch)
+        b.fire(fresh, 1000, 88)
+        self.assertEqual(until(p.poll).name, "lift")
+
     def test_changed_patch_during_inference(self):
         p, b = self.start()
         p.submit(1, img())
@@ -263,6 +299,14 @@ class Tests(unittest.TestCase):
                 c.close()
 
         self.assertEqual(call("action", "wrong"), 403)
+        for bad in (-1, 1001, True, 0.5):
+            self.assertEqual(call("action", wait_ms=bad), 400)
+        self.assertIsNone(call("action", wait_ms=5))
+        result = queue.Queue()
+        waiter = threading.Thread(
+            target=lambda: result.put(call("action", wait_ms=1000))
+        )
+        waiter.start()
         self.assertTrue(
             call(
                 "observe",
@@ -272,7 +316,9 @@ class Tests(unittest.TestCase):
             )
         )
         b.fire(b.q.get(timeout=2))
-        a = until(lambda: call("action"))
+        a = result.get(timeout=2)
+        waiter.join(1)
+        self.assertIsNotNone(a)
         self.assertTrue(call("valid", id=a["id"]))
         self.assertFalse(call("predict", id=a["id"], expected="end at 80 mm"))
         p.lookahead = True

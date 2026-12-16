@@ -25,7 +25,8 @@ import (
 )
 
 const maxPacket = 16 << 20
-const period = time.Second / 12
+const fps = 24
+const period = time.Second / fps
 
 var writeMu sync.Mutex
 
@@ -73,9 +74,9 @@ func encode(ctx context.Context, latest *atomic.Pointer[picture], track *webrtc.
 		encoder = "ffmpeg"
 	}
 	c := exec.CommandContext(ctx, encoder, "-nostdin", "-hide_banner", "-loglevel", "error",
-		"-fflags", "+discardcorrupt", "-probesize", "32", "-analyzeduration", "0", "-f", "mjpeg", "-framerate", "12", "-i", "pipe:0",
+		"-fflags", "+discardcorrupt", "-probesize", "32", "-analyzeduration", "0", "-f", "mjpeg", "-framerate", fmt.Sprint(fps), "-i", "pipe:0",
 		"-an", "-c:v", "libx264", "-threads", "1", "-preset", "veryfast", "-tune", "zerolatency", "-profile:v", "baseline",
-		"-pix_fmt", "yuv420p", "-crf", "22", "-level", "3.1", "-bsf:v", "filter_units=remove_types=6", "-x264-params", "aud=1:keyint=12:min-keyint=12:scenecut=0:repeat-headers=1", "-f", "h264", "pipe:1")
+		"-pix_fmt", "yuv420p", "-crf", "22", "-level", "3.1", "-bsf:v", "filter_units=remove_types=6", "-x264-params", fmt.Sprintf("aud=1:keyint=%[1]d:min-keyint=%[1]d:scenecut=0:repeat-headers=1", fps), "-f", "h264", "pipe:1")
 	hideWindow(c)
 	in, err := c.StdinPipe()
 	if err != nil {
