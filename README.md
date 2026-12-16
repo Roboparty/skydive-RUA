@@ -1,92 +1,74 @@
 # skydive-RUA
 
-**Real-time visual control for simulated robots with Skydive, Go and Python**
+**Asynchronous visual control for simulated robots** &nbsp;·&nbsp; Python policy, Go WebRTC service
 
-[![GitHub](https://img.shields.io/badge/GitHub-skydive--RUA-181717?logo=github&logoColor=white)](https://github.com/Roboparty/skydive-RUA)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-356C82?logo=python&logoColor=white)](pyproject.toml)
-[![MuJoCo](https://img.shields.io/badge/MuJoCo-3.3.7-276749)](examples/pads.py)
-[![License](https://img.shields.io/badge/License-GPL--3.0--only-255b86)](LICENSE)
+[中文说明](docs/zh.md) · [Quick start](#quick-start) · [Robot API](USAGE.md#direct-actions) · [Evaluation data](docs/robodojo/README.md) · [Architecture](docs/transport.md) · [GPL-3.0-only](LICENSE)
 
-[Skydive replay](docs/skydive.mp4) · [Change the goal mid-motion](docs/steer.mp4) · [Architecture](docs/transport.md) · [Usage guide](USAGE.md) · [中文说明](docs/zh.md) · [Python API](rua/policy.py)
+RUA lets a vision model watch a robot move and propose the next action before the current one finishes. The simulator keeps running. The executor checks the actual endpoint before it releases the next command.
 
-## News
+## Six objects, three cameras, one action at a time
 
-- **December 16, 2026** · [RUA 0.3](https://github.com/Roboparty/skydive-RUA/releases/tag/v0.3.0) adds the ruad Go service, continuous WebRTC video, a Skydive backend and multi-episode HTTP control.
-- **December 16, 2026** · RoboParty released RUA 0.2 under GPLv3 with a local RGB controller, an optional vision chat adapter and a two-camera MuJoCo task.
+With Skydive issuing direct JSON commands, **all six targets ended at least 87.8 mm above their starting heights**. Median final lift was **98.47 mm**. The simulator ran at **0.996× real time** with no pauses for inference and no task-specific grasp routine.
 
-## About
+[![Recorded head-camera views of six RoboDojo layouts. The race car and alarm clock pass the 100 mm lift requirement.](docs/robodojo/six-lifts.webp)](docs/robodojo/six-lifts.mp4)
 
-A robot can move while its vision model is still deciding where to click. RUA keeps receiving camera frames during motion, checks whether the requested action is still valid, and waits for the controller to report what happened before accepting the next command.
+[Watch the MP4](docs/robodojo/six-lifts.mp4) · **4× playback** · Labels show final object displacement. Each view holds its last frame when the episode ends.
 
-[![Overhead and side views of four spring-loaded pads. The right panel offers motion controls and a finish button.](docs/panel.png)](docs/skydive.mp4)
+**2/6 passed the 100 mm task.** The race car and alarm clock cleared the threshold. Skydive ended the other four runs early, including the scissors at 99.83 mm. The evaluator measured object height independently. The policy saw the head and wrist cameras, arm state and executor feedback.
 
-*Figure 1. Press red, then blue, and lift the tool. The overhead view supplies the target pixel. The side view shows tool height. A separate evaluator measures how far each pad moved.*
+| Direct JSON policy | Task passes | Median final lift | Decision P50 / P90 | Simulation speed |
+| --- | ---: | ---: | ---: | ---: |
+| Skydive · low | **2/6** | **98.47 mm** | 688 / 965 ms | 0.996× |
+| DeepSeek V4.1 Flash 1214 · thinking off | 0/6 | 0.00 mm | 1,015 / 1,458 ms | 0.998× |
 
-The [Go service](service/main.go) sends the simulated panel over WebRTC. The [Python controller](rua/skydive.py) turns structured model commands into bounded actions. No Freefall executable is required. In the [second replay](docs/steer.mp4), the operator changes the goal during motion. The robot cancels its first move, presses yellow and green, then lifts clear. See [development results, including failed runs](docs/transport.md#development-evidence).
+These are local RoboDojo `general_pickup` results on six paired layouts, one run per policy per layout. The simulation clock ran at 25 control steps per simulated second. Model decisions took longer. Median source-frame-to-execution time was 1.27 s for Skydive and 1.36 s for DeepSeek.
 
-## Direct actions
+[Inspect all 24 trials, including the earlier button controls](docs/robodojo/README.md) · [Recompute the numbers](docs/robodojo/summary.py)
 
-Enable [JSON commands](USAGE.md#direct-actions) to remove the buttons. The model can select a named action, specify a camera target or choose a signed height change. The same one-step prediction and executor checks apply to Skydive and vision chat.
+## Quick start
 
-## Asynchronous control
-
-Python and loopback HTTP support [optional one-step prediction](USAGE.md#one-step-prediction). While one motion runs, the model can propose the next action. The executor verifies the actual endpoint before releasing the candidate. Connect Skydive, an OpenAI-compatible vision chat endpoint, or a provider SDK through `VisionCallback`.
-
-## Code
-
-### Install and run
-
-Use Python 3.10 or newer with a working OpenGL context. From a fresh virtual environment, run the following commands.
+Run the included **MuJoCo pad task** offline with Python 3.10+ and a working OpenGL context. The demo uses a local color controller and needs no account.
 
 ```sh
 git clone https://github.com/Roboparty/skydive-RUA.git
 cd skydive-RUA
-python -m pip install -e ".[live]"
-rua setup
-rua doctor
+python -m pip install -e ".[demo]"
 rua local --name first --seed 23 --order red,blue
 ```
 
-Open `runs/first/result.json`. A complete run has `passed` and `finished_by_model` set to `true`. The first field records the physical result. The second records the backend's finish command, including when the local controller is used. Choose a new run name each time, or omit `--name` to generate one.
+Open `runs/first/result.json`. Look for both `passed` and `finished_by_model`. The first records physical success and the second records the controller's finish command. Omit `--name` for a fresh run ID on repeat runs.
 
-### Run Skydive
+[Offline replay](docs/pads.mp4) · [Skydive replay](docs/skydive.mp4) · [Change the goal mid-motion](docs/steer.mp4) · [Camera panel](docs/panel.png)
 
-The live mode uses an undocumented external service. Use it only with authorized access. The following flag explicitly selects your existing file-based Codex login. The task, camera panel and feedback go to the remote service and use account quota. See [access and privacy](USAGE.md#live-service) first.
+The RoboDojo evaluation used a separate Isaac Sim environment and executor. This repository includes the RUA framework, the pad demo, an example direct-action profile and the evaluation records. It does not bundle RoboDojo assets or a turnkey RoboDojo runner.
+
+## Connect a model
+
+| Backend | Input and output | Start here |
+| --- | --- | --- |
+| Skydive | Continuous WebRTC video, JSON text events or panel clicks | [Access and setup](USAGE.md#live-service) |
+| VisionChat | JPEG panel and text via an OpenAI-compatible endpoint | [Configure the API](USAGE.md#backends) |
+| VisionCallback | Your SDK receives the prompt, turn and panel on a worker thread | [SDK integration](USAGE.md#one-step-prediction) |
+
+For Skydive, install the live dependencies and the pinned Go worker. Use only with authorized access. This experimental external service receives the simulation images, task and feedback and consumes account quota.
 
 ```sh
+python -m pip install -e ".[live]"
+rua setup
+rua doctor
 rua skydive --use-codex-login --seed 23 --order red,blue --record
-rua skydive --use-codex-login --seed 77 --order red,blue --retarget yellow,green
 ```
 
-Use `rua serve` for the [loopback robot API](USAGE.md#local-http-transport), `rua vision` for a compatible image chat model or `rua local` for the [offline RGB baseline](docs/pads.mp4). Live modes never fall back to local color detection.
+## Connect a simulator
 
-### Change the goal offline
+Start with the [direct-action profile](examples/direct.json). A model sends one command per turn, for example `{"action":"move_z","mm":-10}`. The simulator owns inverse kinematics, motion limits and the task judge.
 
-```sh
-python -m examples.pads --seed 77 --order red,blue --retarget yellow,green
-python -m examples.report runs
-```
+1. **Observe.** Submit fresh frames throughout motion. A new frame can replace an unsent one.
+2. **Predict.** While an action runs, pass its planned endpoint to `predict_next()`. RUA can buffer one candidate. Skip this when the next choice depends on contact.
+3. **Verify.** Check the measured pose and return a receipt. Only a completed, verified move can release the prediction. The executor can cancel stale work.
 
-The demo replaces the goal during the first move. The executor checks whether its current command has been revoked before continuing. The final contact sequence should be yellow, then green.
-
-### Project structure
-
-```text
-service/           Go media process, Pion WebRTC and H.264 transport
-rua/               Policy, camera panel, backend interface and local HTTP server
-examples/color.py  Local RGB controller for the pad layout
-examples/pads.py   MuJoCo simulation, execution and independent scoring
-examples/          Replay, reporting and sample profile
-tests/             Offline policy and transport tests
-docs/              Demonstration media and Chinese guide
-```
-
-### Research context
-
-RUA grew out of experiments with Skydive as a high-level visual policy. In an earlier RP1 simulation, the robot picked up a bottle and dropped it into a bin with a task-specific grasp routine. Direct commands timed out. The final comparison used **one development start** and different prompts. Including six earlier attempts, the skill condition passed 1 of 7 runs and direct control passed 0 of 1. These observations do not establish generalization or physical robot performance.
-
-The live Skydive transport and pad task are included. The RP1 controller, assets and benchmark remain separate. See [backend integration](USAGE.md#backends) to connect another model.
+[Python loop](USAGE.md#integrate-a-simulator) · [HTTP protocol](USAGE.md#local-http-transport) · [Tests and source builds](docs/transport.md#source-and-builds) · [Development history](docs/transport.md#development-evidence)
 
 ## License
 
-Copyright © 2026 RoboParty. Released under the [GNU General Public License, version 3 only](LICENSE). See [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY_NOTICES.md).
+Copyright © 2026 RoboParty. Source code is released under [GPL-3.0-only](LICENSE). See [NOTICE](NOTICE) and [third-party notices](THIRD_PARTY_NOTICES.md).

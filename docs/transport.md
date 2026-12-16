@@ -3,13 +3,15 @@
 ```text
 Simulator  →  RGB + state  →  Policy  →  1280 × 720 panel  →  ruad  →  WebRTC
     ↑                           ↓                               ↑         ↓
-    └──── action + receipt ────┘  ←  validated click  ←  data channel ────┘
+    └──── action + receipt ────┘  ←  action or click  ←  data channel ────┘
 ```
+
+The diagram shows the Skydive path. VisionChat sends the observation panel over HTTPS instead. Both paths use the same action validation and receipt logic. See [direct commands](../USAGE.md#direct-actions) and [one-step prediction](../USAGE.md#one-step-prediction).
 
 ## Responsibilities
 
 - [Python policy](../rua/policy.py) keeps one active action, timestamps camera input, binds a decision to a panel handed to the media track, checks dispatch expiry and optional local pixel changes, and records the executor's receipt. A local frame number cannot prove which image the model used.
-- [Session controller](../rua/skydive.py) uses structured data channel events, deduplicates command IDs within each connection, bounds the virtual cursor and refuses keyboard or desktop actions. During motion only the cancel region is actionable. A protocol acknowledgment means a virtual input was handled. The executor and task evaluator decide whether motion completed and the goal was reached.
+- [Session controller](../rua/skydive.py) uses structured data channel events, deduplicates command IDs within each connection, bounds the virtual cursor and refuses keyboard or desktop actions. In direct mode, computer.text carries JSON data to the policy parser. In either mode, a pending prediction cannot execute until the executor verifies the previous action. A protocol acknowledgment means a virtual input was handled. The executor and task evaluator decide whether motion completed and the goal was reached.
 - [Go media process](../service/main.go) owns Pion WebRTC, ICE, the ordered data channel and an FFmpeg encoder. It sends H.264 at a target of 12 fps and synthetic Opus silence. There is no microphone, desktop capture or playback. The latest RGB panel replaces pending video. Control events travel through a separate bounded queue. A new session starts a fresh process.
 - [Local service](../rua/serve.py) supports other simulators through an authenticated loopback HTTP interface. With `--persistent`, a client can reset after stop or completion. A stale episode ID cannot claim actions in the next run.
 
@@ -47,3 +49,8 @@ The two replay files show real Skydive sessions in a synthetic MuJoCo scene. The
 Both recorded runs passed the physical checks and produced a finish receipt. They were selected from nine development attempts with the Go service across two layouts and multiple code revisions. Three attempts passed. Three failed during early video negotiation or delivery, two failed to establish or restore a session, and one stalled after pressing yellow. The successful runs include a second seed 23 run that took 26.98 s. Several H.264 parameters changed together, so the source of the early disconnects is not isolated. A Freefall-based comparison on seed 23 took 14.02 s. This is too little evidence for a speed or reliability claim.
 
 The remote service is experimental and may change or be unavailable. RUA does not host the model. Use only with authorized accounts and approved simulation inputs. No physical robot was used.
+
+
+## Earlier RP1 experiment
+
+A separate bottle-to-bin simulation used one development start and different prompts. A task-specific grasp routine passed once in seven attempts, including six earlier failures. Direct control timed out in its only attempt. The RP1 controller and assets are separate from this repository. The [RoboDojo trials](robodojo/README.md) used a different robot and task.

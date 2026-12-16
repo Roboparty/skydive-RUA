@@ -18,7 +18,7 @@ live = ["mujoco==3.3.7", "imageio-ffmpeg>=0.6"]
 packages = ["rua", "examples"]
 
 [tool.setuptools.package-data]
-examples = ["stage.json"]
+examples = ["stage.json", "direct.json"]
 
 [project.scripts]
 rua = "rua.cli:main"

@@ -45,7 +45,7 @@ The simulator advances in 2 ms steps. The stage updates at a target of 50 Hz and
 
 ## Backends
 
-The local demo needs no service credentials. The [optional image chat adapter](rua/providers.py) sends a rendered panel, the goal, profile instructions, actuator status and recent feedback to an endpoint you specify. Each request includes a JPEG. The backend expects a JSON object such as `{"x":420,"y":305}` in the message content, with integer coordinates on a 1280 × 720 panel.
+The local demo needs no service credentials. The [optional image chat adapter](rua/providers.py) sends a rendered panel, the goal, profile instructions, actuator status and recent feedback to an endpoint you specify. Each request includes a JPEG. In button mode the backend expects a JSON object such as `{"x":420,"y":305}` in the message content, with integer coordinates on a 1280 × 720 panel. For named commands use [direct actions](#direct-actions).
 
 Set `VISION_BASE_URL` including the API prefix, `VISION_MODEL` and, if required, `VISION_API_KEY` in the environment. The adapter appends `/chat/completions`. It accepts HTTPS or loopback HTTP. Only use services and observations you are authorized to use. Keep secrets out of task text and logs.
 
@@ -57,7 +57,7 @@ The standard profile has a 1.8 s observation lifetime. A slow model can cause st
 
 ### Implement a backend
 
-Subclass [Backend](rua/providers.py). Call the parent `connect` to initialize a new epoch. Receive rendered panels in `show`, and enqueue a `Click` in response to `ask(ticket, text, image)` using the active epoch, the host's monotonic time and the same ticket. Use `self.post` to deliver it. See [ColorBackend](examples/color.py) for a local implementation.
+Subclass [Backend](rua/providers.py). Call the parent `connect` to initialize a new epoch. Receive rendered panels in `show`, and enqueue a `Command` in direct mode or a `Click` in button mode in response to `ask(ticket, text, image)` using the active epoch, the host's monotonic time and the same ticket. Use `self.post` to deliver it. See [ColorBackend](examples/color.py) for a local implementation.
 
 For a continuous transport, set `streaming = True`, update `last_encoded` when a frame has been accepted, and handle negative tickets as operator guidance. Signal a lost connection with `self.dead.set()`. Release transport resources in `close`. Match replies to tickets where possible. Untagged replies can be ambiguous after a timeout.
 
@@ -123,7 +123,7 @@ Keep the endpoint description within 240 characters. Skip prediction when you ne
 
 For vision chat, set `VISION_BASE_URL`, `VISION_MODEL` and `VISION_API_KEY`. Optional `VISION_OPTIONS` takes a JSON object of provider parameters. Python `options` takes precedence. Only use options the provider supports. Chat sends a single JPEG panel and reuses HTTP connections when available.
 
-For other SDKs use `VisionCallback(predict)`. The callback receives the full task prompt, current turn text and a PIL panel. Return an integer pixel pair in the 1280 × 720 panel. Set an SDK timeout, as worker calls may overlap after a timeout. Streaming integrations can subclass `Backend`.
+For other SDKs use `VisionCallback(predict)`. The callback receives the full task prompt, current turn text and a PIL panel. Return a JSON action in direct mode or an integer pixel pair in button mode. Set an SDK timeout, as worker calls may overlap after a timeout. Streaming integrations can subclass `Backend`.
 
 Trace predictions using `parent` in invite and decision events. A forecast_check event with `buffered=true` means a reply arrived before feedback. Check dispatch and executor logs for actual use.
 

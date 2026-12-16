@@ -1,33 +1,54 @@
-# skydive-RUA 0.3
+# skydive-RUA 中文指南
 
-RUA 把仿真器相机画面持续发给视觉策略。Go 编写的 ruad 负责 WebRTC、视频传输和数据通道。Python 负责会话、动作检查、取消和执行回执。在线模式调用外部 Skydive 模型，无需 Freefall 客户端。离线模式使用本地颜色检测。
+[English](../README.md) · [接口说明](../USAGE.md) · [评测与原始统计](robodojo/README.md) · [传输架构](transport.md)
 
-[在线实测回放](skydive.mp4) · [中途改指令](steer.mp4) · [架构与失败记录](transport.md) · [接口文档](../USAGE.md)
+RUA 让视觉模型在仿真机器人运动时继续看画面，提前给出下一条动作。执行器核对实际位姿后才放行候选指令。等待模型期间，仿真继续运行。
 
-## 安装
+## 六个物体的抓取实测
 
-在虚拟环境中进入仓库根目录。需要 Python 3.10 及以上版本和可用的 OpenGL 环境。
+Skydive 直接输出 JSON 动作，在六个布局中都将目标抬高了至少 **87.8 毫米**，最终抬升中位数为 **98.47 毫米**。仿真达到 **0.996 倍实时速度**。模型使用头部及双腕画面、机械臂状态和动作回执，全程没有调用手写抓取技能。
+
+[![六局同步回放，赛车和闹钟达到任务要求](robodojo/six-lifts.webp)](robodojo/six-lifts.mp4)
+
+[播放视频](robodojo/six-lifts.mp4) · 4 倍速，标注的是每局结束时物体相对初始位置的高度。先结束的画面保留末帧。
+
+| 直接指令模式 | 抬升 100 毫米达标 | 最终抬升中位数 | 决策中位数 / P90 | 仿真倍速 |
+| --- | ---: | ---: | ---: | ---: |
+| Skydive 低思考 | **2/6** | 98.47 毫米 | 688 / 965 毫秒 | 0.996× |
+| DeepSeek V4.1 Flash 1214 关闭思考 | 0/6 | 0.00 毫米 | 1,015 / 1,458 毫秒 | 0.998× |
+
+赛车和闹钟通过了裁判。另四局由 Skydive 提前结束，其中剪刀停在 99.83 毫米。六个独立布局来自 RoboDojo 的同一项本地仿真任务，每种配置各跑一次。没有提交排行榜或测试真机。两组从来源画面到动作开始的中位数分别为 1.27 秒和 1.36 秒。
+
+运行 `python docs/robodojo/summary.py` 可以复算本轮与上轮按钮控制的结果。统计文件共覆盖 24 局，包含失败和提前结束的案例。
+
+## 先跑离线示例
+
+需要 Python 3.10 及以上版本和可用的 OpenGL 环境。在仓库根目录的虚拟环境内运行以下命令。
+
+```sh
+python -m pip install -e ".[demo]"
+rua local --name first --seed 23 --order red,blue
+```
+
+打开 `runs/first/result.json`，检查物理判分 `passed` 和结束指令 `finished_by_model`。再次运行时去掉 `--name first` 即可自动生成新目录。这个示例使用 MuJoCo 按压任务和本地颜色检测。RoboDojo 的 Isaac Sim 环境、资产与专用执行器需另行准备。
+
+[离线回放](pads.mp4) · [在线回放](skydive.mp4) · [运动中改目标](steer.mp4)
+
+## 接入模型和仿真器
+
+- [直接动作](../USAGE.md#direct-actions)使用[示例配置](../examples/direct.json)。每次只接收一条指令，例如 `{"action":"close"}`。水平目标使用头部相机原图坐标，升降使用带正负号的毫米值。
+- [单步提前预测](../USAGE.md#one-step-prediction)通过 `predict_next()` 提供当前运动的预计终点。只有执行成功且实际位姿通过校验才保留候选动作。合爪等依赖接触结果的操作后应重新观察。
+- [视觉 API](../USAGE.md#backends)通过环境变量配置 `VISION_BASE_URL`、`VISION_MODEL` 和 `VISION_API_KEY`。其他 SDK 可使用 `VisionCallback`。跨进程接入见[本机 HTTP 接口](../USAGE.md#local-http-transport)。
+
+## 使用 Skydive
 
 ```sh
 python -m pip install -e ".[live]"
 rua setup
 rua doctor
-```
-
-安装命令按平台下载和校验本仓库发布的 ruad。Windows x64 已实测。Linux x64 已交叉编译，未实测。也可以在 service 目录自行编译，设置 RUA_DAEMON 指向可信程序的绝对路径。
-
-## 选择后端
-
-```sh
-rua local --seed 23 --order red,blue
 rua skydive --use-codex-login --seed 23 --order red,blue --record
-rua skydive --use-codex-login --seed 77 --order red,blue --retarget yellow,green
-rua vision --seed 23 --order red,blue
 ```
 
-- local 可以离线跑通任务。skydive 使用实时会话。vision 需要自行配置 VISION_BASE_URL、VISION_MODEL 以及按需提供的 VISION_API_KEY。在线失败时不会切换到颜色检测。
-- Skydive 接口未公开文档，可能变更。仅在账号获准访问且符合服务条款时使用。显式指定 `--use-codex-login` 后，Python 从本机 Codex 登录文件读取现有会话，只向固定的 ChatGPT HTTPS 地址提交信令，不刷新或改写登录文件。会消耗账号额度。不要把密钥写进指令。
-- 在线模式会发送合成相机面板、任务、状态和回执。服务不采集桌面和麦克风。每局在 runs 目录记录指令、动作、时间和结果。加 `--record` 才额外保存相机和决策画面。创建当局目录下的 STOP 文件可请求终止。
-- `rua serve` 提供本机 HTTP 接口。设置随机的 RUA_TOKEN 并用 `--persistent` 可以连续运行多局。具体请求格式见[服务文档](../USAGE.md#local-http-transport)。
+`rua setup` 下载并校验 Go 媒体程序。Skydive 是未公开接口文档的外部服务，仅限获得授权且符合服务条款时使用。显式指定登录选项后，客户端读取现有 Codex 登录文件。相机画面、任务、状态与回执会发送到远端并消耗额度。不要在提示词或仓库中存放密钥。程序不采集桌面或麦克风，在线失败也不会回退到离线控制。
 
-早期 RP1 控制器、私有资产与裁判不在公开仓库。上述回放均为仿真。采用 [GPL-3.0-only](../LICENSE)，第三方许可见[说明](../THIRD_PARTY_NOTICES.md)。
+[软件许可](../LICENSE) · [第三方说明](../THIRD_PARTY_NOTICES.md)
