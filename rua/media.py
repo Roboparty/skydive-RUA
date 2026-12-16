@@ -55,7 +55,14 @@ class Peer:
                 "LD_LIBRARY_PATH",
             }
         }
-        env["RUA_FFMPEG"] = encoder()
+        self.inline = os.getenv("RUA_DIRECT_H264") in ("1", "early")
+        if self.inline:
+            from .screen import ScreenEncoder
+
+            self.codec = ScreenEncoder()
+            self.early = os.getenv("RUA_DIRECT_H264") == "early"
+        else:
+            env["RUA_FFMPEG"] = encoder()
         self.proc = subprocess.Popen(
             [str(worker)],
             stdin=subprocess.PIPE,
@@ -65,7 +72,7 @@ class Peer:
             cwd=worker.parent,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        self.send(dict(kind="start"))
+        self.send(dict(kind="start", video="h264") if self.inline else dict(kind="start"))
         for fn in (self.read, self.write):
             t = threading.Thread(target=self.run, args=(fn,), daemon=True)
             self.threads.append(t)
@@ -74,7 +81,7 @@ class Peer:
     def run(self, fn):
         try:
             fn()
-        except (OSError, EOFError, ValueError, KeyError, TypeError, queue.Full):
+        except (OSError, EOFError, ValueError, KeyError, TypeError, RuntimeError, queue.Full):
             self.on_packet(
                 {"type": "peer.fatal", "reason": "invalid media packet or closed pipe"},
                 time.monotonic(),
@@ -97,8 +104,11 @@ class Peer:
         self.wake.set()
 
     def write(self):
+        seq = None
+        due = 0
         while not self.dead.is_set():
-            self.wake.wait(0.5)
+            wait = max(0, due - time.perf_counter()) if seq is not None else 0.5
+            self.wake.wait(wait)
             self.wake.clear()
             while not self.dead.is_set():
                 try:
@@ -107,8 +117,23 @@ class Peer:
                     break
                 write_packet(self.proc.stdin, msg)
             with self.lock:
+                if self.inline:
+                    # Only a fresh panel can take a future slot. Repeats stay paced.
+                    lead = due - time.perf_counter()
+                    if lead > 0 and (
+                        not self.early or self.latest is None or lead > 1 / self.codec.fps
+                    ):
+                        continue
                 frame, self.latest = self.latest, None
-            if frame and not self.dead.is_set():
+            if self.inline and (frame or seq is not None):
+                if frame:
+                    seq = frame[0]
+                now = time.perf_counter()
+                step = 1 / self.codec.fps
+                due = max(due + step, now + step / 2) if due else now + step
+                data = self.codec.encode(frame[1] if frame else None)
+                write_packet(self.proc.stdin, b"H" + struct.pack(">Q", seq) + data)
+            elif frame and not self.dead.is_set():
                 write_packet(
                     self.proc.stdin, b"V" + struct.pack(">Q", frame[0]) + frame[1]
                 )
@@ -119,6 +144,8 @@ class Peer:
             if not raw or len(raw) > MAX_PACKET:
                 return
             msg = json.loads(raw)
+            if msg["kind"] == "rtt":
+                self.on_packet({"type": "peer.rtt", "ms": msg["ms"]}, time.monotonic())
             if msg["kind"] == "frame":
                 self.on_frame(msg["seq"])
             if msg["kind"] == "state":

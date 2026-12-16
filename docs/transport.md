@@ -54,3 +54,21 @@ The remote service is experimental and may change or be unavailable. RUA does no
 ## Earlier RP1 experiment
 
 A separate bottle-to-bin simulation used one development start and different prompts. A task-specific grasp routine passed once in seven attempts, including six earlier failures. Direct control timed out in its only attempt. The RP1 controller and assets are separate from this repository. The [RoboDojo trials](robodojo/README.md) used a different robot and task.
+
+
+## Optional direct H.264 transport
+
+Use a source build of ruad with the matching Python client. Install the optional codec in your environment with `python -m pip install -e ".[direct-video]"`. These PowerShell commands run from the repository root.
+
+```powershell
+Push-Location service
+go build -trimpath -o ruad.exe .
+Pop-Location
+$env:RUA_DAEMON = (Resolve-Path service/ruad.exe).Path
+$env:RUA_DIRECT_H264 = "1"
+python -m rua.cli doctor
+```
+
+The client encodes one complete H.264 access unit per 1280 × 720 panel or repeat and sends it through the length-prefixed pipe. This removes the MJPEG conversion and the wait for the next access unit delimiter. Mode `1` uses 24 fps pacing. Mode `early` allows one fresh panel to take its next slot early, keeping repeated frames paced. Clear `RUA_DIRECT_H264` for the original FFmpeg transport. The pinned v0.3.0 binary only supports that original transport.
+
+A frame notification still indicates local submission to the video track. The `peer_rtt` event reports the smoothed SCTP round-trip estimate in milliseconds. It includes acknowledgment behavior and cannot isolate model inference time. No changes to action validity or receipt handling are required.

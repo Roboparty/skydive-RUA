@@ -65,7 +65,11 @@ def verify(blob, digest):
 
 
 def inspect_runtime():
-    encoder()
+    if os.getenv("RUA_DIRECT_H264") in ("1", "early"):
+        if not os.getenv("RUA_DAEMON"):
+            raise RuntimeError("Direct H.264 needs RUA_DAEMON set to a source build")
+    else:
+        encoder()
     if custom := os.environ.get("RUA_DAEMON"):
         path = Path(custom)
         if not path.is_absolute() or not path.is_file():

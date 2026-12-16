@@ -89,7 +89,7 @@ class Skydive(Backend):
         self.phase = phase
         if phase != "READY":
             self.ticket = None
-        self.peer.video(frame, jpeg(im))
+        self.peer.video(frame, im.copy() if self.peer.inline else jpeg(im))
 
     def event(self, kind, **kw):
         self.peer.send(
@@ -160,6 +160,8 @@ class Skydive(Backend):
                 "rtc_error",
                 code=str(event.get("error", {}).get("code", "unknown"))[:48],
             )
+        if kind == "peer.rtt":
+            self.log("peer_rtt", ms=event["ms"])
         if kind == "peer.state":
             self.log("rtc_state", state=event["state"])
         if kind == "peer.fatal":

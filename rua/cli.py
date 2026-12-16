@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 
 import argparse
+import os
 import sys
 
 from .runtime import VERSION, encoder, inspect_runtime, install
@@ -38,11 +39,19 @@ def main():
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         try:
-            codecs = subprocess.run(
-                [encoder(), "-hide_banner", "-encoders"], check=True, **kwargs
-            ).stdout
-            if b"libx264 " not in codecs:
-                raise RuntimeError("FFmpeg must include libx264")
+            if os.getenv("RUA_DIRECT_H264") in ("1", "early"):
+                from .screen import ScreenEncoder
+
+                ScreenEncoder()
+                probe = subprocess.run([str(loc), "video-formats"], check=True, **kwargs)
+                if b"h264" not in probe.stdout.split():
+                    raise RuntimeError("Worker lacks direct H.264 support")
+            else:
+                codecs = subprocess.run(
+                    [encoder(), "-hide_banner", "-encoders"], check=True, **kwargs
+                ).stdout
+                if b"libx264 " not in codecs:
+                    raise RuntimeError("FFmpeg must include libx264")
             version = (
                 subprocess.run([str(loc), "version"], check=True, **kwargs)
                 .stdout.decode()

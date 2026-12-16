@@ -146,7 +146,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(init, []byte(`{"kind":"start"}`)) {
+	direct := bytes.Equal(init, []byte(`{"kind":"start","video":"h264"}`))
+	if !direct && !bytes.Equal(init, []byte(`{"kind":"start"}`)) {
 		return errors.New("expected start")
 	}
 	m := &webrtc.MediaEngine{}
@@ -236,7 +237,23 @@ func run() error {
 		return errors.New("answer rejected")
 	}
 	var latest atomic.Pointer[picture]
-	go func() { fail(encode(ctx, &latest, video)) }()
+	if !direct {
+		go func() { fail(encode(ctx, &latest, video)) }()
+	}
+	go func() {
+		tick := time.NewTicker(time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if s := pc.SCTP().Stats().SmoothedRoundTripTime; s > 0 {
+					emit(map[string]any{"kind": "rtt", "ms": s * 1000})
+				}
+			}
+		}
+	}()
 	go func() {
 		t := time.NewTicker(20 * time.Millisecond)
 		defer t.Stop()
@@ -253,13 +270,26 @@ func run() error {
 		}
 	}()
 	go func() {
+		var last uint64
 		for {
 			b, e := readPacket(input)
 			if e != nil {
 				fail(e)
 				return
 			}
-			if len(b) > 10 && b[0] == 'V' && b[9] == 255 && b[10] == 216 {
+			if direct && len(b) > 13 && b[0] == 'H' && bytes.HasPrefix(b[9:], []byte{0, 0, 0, 1}) {
+				id := binary.BigEndian.Uint64(b[1:9])
+				if err := video.WriteSample(media.Sample{Data: b[9:], Duration: period}); err != nil {
+					fail(err)
+					return
+				}
+				if id != last {
+					emit(map[string]any{"kind": "frame", "seq": id})
+					last = id
+				}
+				continue
+			}
+			if !direct && len(b) > 10 && b[0] == 'V' && b[9] == 255 && b[10] == 216 {
 				latest.Store(&picture{binary.BigEndian.Uint64(b[1:9]), b[9:]})
 				continue
 			}
@@ -281,6 +311,10 @@ func run() error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "video-formats" {
+		fmt.Println("jpeg h264")
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "version" {
 		fmt.Println("ruad 0.3.0")
 		return
