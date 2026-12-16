@@ -66,12 +66,22 @@ def serve(policy, key, port=0, *, persistent=False):
             return a.wire(time.monotonic()) if a else None
         if op == "valid":
             return policy.valid(req["id"])
+        if op == "predict":
+            return policy.predict_next(req["id"], req["expected"])
         if op == "ack":
-            return policy.feedback(req["id"], req["result"], req.get("detail", ""))
+            return policy.feedback(
+                req["id"],
+                req["result"],
+                req.get("detail", ""),
+                endpoint_ok=req.get("endpoint_ok", False),
+            )
         if op == "status":
             with policy.lock:
                 return {
                     "phase": policy.phase,
+                    "executing": policy.executing.id if policy.executing else None,
+                    "predicting": bool(policy.forecast),
+                    "buffered": bool(policy.pending and policy.executing),
                     "backend": type(policy.backend).__name__,
                     "connected": policy.connected.is_set(),
                     "actions": policy.actions,
@@ -151,6 +161,8 @@ def main(argv=None):
         help="Use your existing Codex login for Skydive only",
     )
     ap.add_argument("profile", type=Path)
+    ap.add_argument("--lookahead", action="store_true")
+    ap.add_argument("--settle-seconds", type=float, default=0.16)
     ap.add_argument("--goal", required=True)
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--provider", choices=["vision", "skydive"], required=True)
@@ -166,6 +178,8 @@ def main(argv=None):
             Skydive(use_codex_login=args.use_codex_login)
             if args.provider == "skydive"
             else VisionChat(),
+            lookahead=args.lookahead,
+            settle_seconds=args.settle_seconds,
         ) as pi,
         serve(
             pi, os.environ["RUA_TOKEN"], args.port, persistent=args.persistent

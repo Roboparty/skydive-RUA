@@ -71,6 +71,71 @@ class Tests(unittest.TestCase):
         b.fire(ticket)
         return until(p.poll)
 
+    def test_callback_model(self):
+        from rua import VisionCallback
+
+        seen = []
+
+        def predict(task, turn, panel):
+            seen.append((task, panel.size))
+            return 1000, 88
+
+        p, _ = self.start(VisionCallback(predict))
+        p.submit(1, img())
+        self.assertEqual(until(p.poll).name, "lift")
+        self.assertEqual(seen, [(p._prompt(), (1280, 720))])
+
+    def test_verified_lookahead(self):
+        p, b = self.start()
+        p.lookahead = True
+        first = self.action(p, b)
+        self.assertTrue(p.predict_next(first.id, "ending at z=80"))
+        self.assertFalse(p.predict_next(first.id, "duplicate"))
+        b.fire(b.q.get(timeout=2), 1000, 88)
+        until(lambda: p.pending)
+        self.assertIsNone(p.poll())
+        p.feedback(first.id, "completed", endpoint_ok=True)
+        self.assertEqual(p.poll().name, "lift")
+
+    def test_cancel_buffered_forecast(self):
+        p, b = self.start()
+        p.lookahead = True
+        first = self.action(p, b)
+        p.predict_next(first.id, "end at z=80")
+        b.fire(b.q.get(timeout=2))
+        until(lambda: p.phase == "MOVING" and p.pending)
+        b.fire(None, 1050, 640)
+        until(lambda: not p.valid(first.id))
+        p.feedback(first.id, "completed", endpoint_ok=True)
+        self.assertIsNone(p.poll())
+
+    def test_unverified_forecast_is_discarded(self):
+        p, b = self.start()
+        p.lookahead = True
+        first = self.action(p, b)
+        p.predict_next(first.id, "end at z=80")
+        b.fire(b.q.get(timeout=2))
+        until(lambda: p.pending)
+        p.feedback(first.id, "completed")
+        self.assertIsNone(p.poll())
+        self.assertIsNone(p.pending)
+
+    def test_late_forecast_after_failure(self):
+        p, b = self.start()
+        p.lookahead = True
+        first = self.action(p, b)
+        p.predict_next(first.id, "end at z=80")
+        ticket = b.q.get(timeout=2)
+        p.feedback(first.id, "failed", endpoint_ok=True)
+        time.sleep(
+            0.025
+        )  # Windows monotonic clock may still equal the receipt barrier.
+        p.submit(2, img())
+        fresh = b.q.get(timeout=2)
+        b.fire(ticket)
+        b.fire(fresh, 1000, 88)
+        self.assertEqual(until(p.poll).name, "lift")
+
     def test_projection(self):
         _, z = board(PROFILE, Observation(1, 1, img()), "READY", 1, "")
         self.assertIsNone(resolve(z, 450, 90))
@@ -209,7 +274,14 @@ class Tests(unittest.TestCase):
         b.fire(b.q.get(timeout=2))
         a = until(lambda: call("action"))
         self.assertTrue(call("valid", id=a["id"]))
-        self.assertTrue(call("ack", id=a["id"], result="completed"))
+        self.assertFalse(call("predict", id=a["id"], expected="end at 80 mm"))
+        p.lookahead = True
+        self.assertTrue(call("predict", id=a["id"], expected="end at 80 mm"))
+        b.fire(b.q.get(timeout=2), 1000, 88)
+        until(lambda: call("status")["buffered"])
+        self.assertIsNone(call("action"))
+        self.assertTrue(call("ack", id=a["id"], result="completed", endpoint_ok=True))
+        self.assertEqual(call("action")["name"], "lift")
         self.assertFalse(call("ack", id=a["id"], result="completed"))
         self.assertEqual(call("ack", id="foreign", result="completed"), 400)
 

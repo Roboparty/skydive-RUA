@@ -71,11 +71,54 @@ class Backend:
         pass
 
 
+class VisionCallback(Backend):
+    """Wrap a blocking provider SDK. predict(task, turn, panel) returns pixel (x,y)."""
+
+    def __init__(self, predict):
+        super().__init__()
+        self.predict = predict
+
+    def ask(self, ticket, text, im):
+        dead, epoch, task, log = self.dead, self.epoch, self.task, self.log
+
+        def work():
+            try:
+                x, y = self.predict(task, text, im.copy())
+                if (
+                    type(x) is not int
+                    or type(y) is not int
+                    or not (0 <= x < im.width and 0 <= y < im.height)
+                ):
+                    raise ValueError("invalid point")
+                if not dead.is_set():
+                    self.post(Click(epoch, time.monotonic(), x, y, ticket))
+            except Exception as exc:
+                log("api_error", kind=type(exc).__name__, ticket=ticket, epoch=epoch)
+                dead.set()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def close(self):
+        self.dead.set()
+
+
 class VisionChat(Backend):
     """Image+text chat adapter. Remote URLs require HTTPS."""
 
-    def __init__(self, base_url=None, model=None, api_key=None):
+    def __init__(self, base_url=None, model=None, api_key=None, *, options=None):
         super().__init__()
+        if options is None:
+            options = json.loads(os.getenv("VISION_OPTIONS", "{}"))
+        if not isinstance(options, dict) or options.keys() & {
+            "model",
+            "messages",
+            "stream",
+            "tools",
+            "tool_choice",
+        }:
+            raise ValueError("invalid vision request options")
+        self.options = dict(options)
+        self.pool = queue.SimpleQueue()
         self.model = model or os.environ["VISION_MODEL"]
         self.u = u = urllib.parse.urlsplit(base_url or os.environ["VISION_BASE_URL"])
         if u.username or u.password or u.query or u.fragment or not u.hostname:
@@ -101,6 +144,7 @@ class VisionChat(Backend):
         dead = self.dead
         log = self.log
         task = self.task
+        pool = self.pool
 
         def work():
             conn = None
@@ -109,11 +153,12 @@ class VisionChat(Backend):
                     task
                     + "\n"
                     + text
-                    + '\nReturn just {"x":123,"y":234}, integer pixel coordinates in this 1280 x 720 panel.'
+                    + '\nReturn only a JSON object with integer fields "x" and "y" in absolute 1280 x 720 panel pixels.'
                 )
                 data = "data:image/jpeg;base64," + base64.b64encode(jpeg(im)).decode()
                 body = json.dumps(
                     {
+                        **self.options,
                         "model": self.model,
                         "messages": [
                             {
@@ -129,20 +174,38 @@ class VisionChat(Backend):
                 h = {"Content-Type": "application/json"}
                 if self.key:
                     h["Authorization"] = "Bearer " + self.key
-                conn = (
-                    http.client.HTTPSConnection
-                    if self.u.scheme == "https"
-                    else http.client.HTTPConnection
-                )(self.u.hostname, self.u.port, timeout=15)
+                try:
+                    conn = pool.get_nowait()
+                except queue.Empty:
+                    factory = (
+                        http.client.HTTPSConnection
+                        if self.u.scheme == "https"
+                        else http.client.HTTPConnection
+                    )
+                    conn = factory(self.u.hostname, self.u.port, timeout=15)
+                started = time.monotonic()
                 conn.request(
                     "POST", self.u.path.rstrip("/") + "/chat/completions", body, h
                 )
                 r = conn.getresponse()
                 if r.status != 200:
+                    log("api_status", ticket=ticket, status=r.status)
                     raise RuntimeError("request failed")
-                answer = json.loads(
-                    json.loads(r.read(2097152))["choices"][0]["message"]["content"]
+                response = json.loads(r.read(2097152))
+                log(
+                    "api_response",
+                    ticket=ticket,
+                    model=response.get("model"),
+                    elapsed_ms=round(1000 * (time.monotonic() - started), 2),
+                    reasoning_tokens=(
+                        (response.get("usage") or {}).get("completion_tokens_details")
+                        or {}
+                    ).get("reasoning_tokens"),
                 )
+                answer = json.loads(response["choices"][0]["message"]["content"])
+                if not dead.is_set() and not r.will_close:
+                    pool.put(conn)
+                    conn = None
                 x, y = answer["x"], answer["y"]
                 if (
                     type(x) != int
@@ -163,3 +226,6 @@ class VisionChat(Backend):
 
     def close(self):
         self.dead.set()
+        pool, self.pool = self.pool, queue.SimpleQueue()
+        while not pool.empty():
+            pool.get().close()

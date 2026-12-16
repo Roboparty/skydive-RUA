@@ -70,6 +70,31 @@ For a continuous transport, set `streaming = True`, update `last_encoded` when a
 
 The [stage implementation](examples/pads.py) shows the complete execution loop. This software is intended for simulation. It has not been validated for physical robot control.
 
+### One-step prediction
+
+Prediction is opt-in. The executor supplies a planned endpoint while the current action is moving and verifies the measured outcome before it accepts the next command.
+
+```python
+from rua import Policy, VisionChat
+
+backend = VisionChat(options={"thinking": {"type": "disabled"}, "max_tokens": 48})
+policy = Policy(profile, backend, lookahead=True, settle_seconds=0.02)
+# After reset(), submit() and a successful poll(), while action is moving
+policy.predict_next(action.id, "Right arm will reach XYZ [80, 50, 120] mm")
+# Keep submitting observations and checking valid() on each control tick.
+# When the executor has completed the motion and checked the actual pose
+policy.feedback(action.id, "completed", endpoint_ok=pose_matches)
+next_action = policy.poll()  # May still be None
+```
+
+Keep the endpoint description within 240 characters. Skip prediction when you need a fresh observation of grip or contact. The executor defines the tolerances. A single buffered candidate or outstanding request survives only a completed receipt with an explicit boolean `endpoint_ok=True`. A failed check discards the candidate and invalidates late replies. Expiry, steering and cancellation still apply.
+
+For vision chat, set `VISION_BASE_URL`, `VISION_MODEL` and `VISION_API_KEY`. Optional `VISION_OPTIONS` takes a JSON object of provider parameters. Python `options` takes precedence. Only use options the provider supports. Chat sends a single JPEG panel and reuses HTTP connections when available.
+
+For other SDKs use `VisionCallback(predict)`. The callback receives the full task prompt, current turn text and a PIL panel. Return an integer pixel pair in the 1280 × 720 panel. Set an SDK timeout, as worker calls may overlap after a timeout. Streaming integrations can subclass `Backend`.
+
+Trace predictions using `parent` in invite and decision events. A forecast_check event with `buffered=true` means a reply arrived before feedback. Check dispatch and executor logs for actual use.
+
 ### Local HTTP transport
 
 The [local server](rua/serve.py) hosts one active episode at a time with either Skydive or VisionChat. Provide a random ASCII secret of at least 32 characters through `RUA_TOKEN` on the server and caller. Both must share a monotonic clock.
@@ -85,7 +110,8 @@ Use the printed loopback port and episode ID. POST JSON to `/v1/<operation>` wit
 | `observe` | `seq`, `captured`, `images` keyed by camera with base64 JPEG or PNG, optional `status` |
 | `action` | A single action or null |
 | `valid` | Supply `id` to check the active action |
-| `ack` | `id`, `result`, optional `detail` |
+| `predict` | Enable `--lookahead`, then pass active `id` and an `expected` endpoint description |
+| `ack` | `id`, `result`, optional `detail` and `endpoint_ok` (default false) |
 | `status` | Backend, connection, phase, epoch, frame, latest media index, action count, last receipt and stop state |
 | `reset` | With `--persistent`, pass the current episode ID and a new `goal` after completion or stop. Use the returned episode ID on all subsequent requests. |
 | `steer`, `hint` | Updated instruction in `text` |

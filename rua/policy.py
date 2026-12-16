@@ -67,7 +67,20 @@ class Journal:
 class Policy:
     """One live episode at a time. submit() and poll() never call a model on the caller thread."""
 
-    def __init__(self, profile, backend, *, output="runs", record=False):
+    def __init__(
+        self,
+        profile,
+        backend,
+        *,
+        output="runs",
+        record=False,
+        lookahead=False,
+        settle_seconds=0.16,
+    ):
+        if not 0 <= settle_seconds <= 2:
+            raise ValueError("invalid settle interval")
+        self.settle_seconds = settle_seconds
+        self.lookahead = lookahead
         self.profile = profile
         self.backend = backend
         self.output = Path(output)
@@ -91,6 +104,8 @@ class Policy:
             goal=goal,
             profile=asdict(self.profile),
             backend=type(self.backend).__name__,
+            lookahead=self.lookahead,
+            settle_seconds=self.settle_seconds,
         )
         self.goal = goal
         self.epoch = 0
@@ -101,6 +116,7 @@ class Policy:
         self.last_receipt = -1
         self.pending = None
         self.executing = None
+        self.forecast = None
         self.revoked = False
         self.previous = "No motion yet"
         self.barrier = -1.0
@@ -157,6 +173,7 @@ class Policy:
             return True
 
     def _invalidate(self, why):
+        self.forecast = None
         if self.pending:
             self.log("discard", id=self.pending.id, reason=why)
         self.pending = None
@@ -246,6 +263,7 @@ class Policy:
                 self.log("discard", reason="target moved before dispatch", id=a.id)
                 return None
             self.executing = a
+            self.execution_anchor = self.anchor
             self.revoked = False
             self.began = time.monotonic()
             self.phase = "MOVING"
@@ -272,7 +290,27 @@ class Policy:
                 self._invalidate("expired motion lease")
             return ok
 
-    def feedback(self, action_id, result, detail=""):
+    def predict_next(self, action_id, expected):
+        """Invite one speculative click for a known endpoint. Never starts motion."""
+        if not isinstance(expected, str) or not expected.strip() or len(expected) > 240:
+            raise ValueError("provide a short predicted endpoint")
+        with self.lock:
+            if (
+                not self.lookahead
+                or self.forecast
+                or not self.valid(action_id)
+                or self.executing.name == "done"
+                or self.actions >= self.profile.max_actions
+            ):
+                return False
+            self.forecast = (action_id, " ".join(expected.split()))
+            self.round_gen += 1
+            self.log(
+                "forecast", parent=action_id, expected=expected, tick=self.last_seq
+            )
+            return True
+
+    def feedback(self, action_id, result, detail="", *, endpoint_ok=False):
         if result not in ("completed", "failed", "cancelled", "rejected"):
             raise ValueError("invalid receipt")
         detail = " ".join(str(detail).splitlines())[:140]
@@ -289,13 +327,34 @@ class Policy:
             self.previous = f"{a.name}: {result} {detail}".strip()
             memory = self.previous
             if a.camera:
-                memory += f" at {a.camera} pixel {a.xy} in {self.anchor.images[a.camera].size}"
+                memory += f" at {a.camera} pixel {a.xy} in {self.execution_anchor.images[a.camera].size}"
             if self.revoked:
                 memory += " (revoked, verify visually)"
             self.history.append(memory)
-            self.last_receipt = self.last_seq
-            self.barrier = time.monotonic()
-            self.round_gen += 1
+            keep = bool(
+                self.forecast
+                and endpoint_ok is True
+                and result == "completed"
+                and not self.revoked
+                and self.forecast[0] == action_id
+            )
+            if self.forecast:
+                self.log(
+                    "forecast_check",
+                    parent=action_id,
+                    keep=keep,
+                    buffered=bool(self.pending),
+                )
+                self.forecast = None
+            if not keep:
+                if self.pending:
+                    self.log(
+                        "discard", id=self.pending.id, reason="unverified endpoint"
+                    )
+                    self.pending = None
+                self.last_receipt = self.last_seq
+                self.barrier = time.monotonic()
+                self.round_gen += 1
             self.log(
                 "receipt",
                 id=a.id,
@@ -314,7 +373,14 @@ class Policy:
             "GOAL: "
             + self.goal
             + "\n"
-            + RULES
+            + (
+                RULES.replace(
+                    "Wait for fresh images and the receipt after each click.",
+                    "READY NEXT means predict one click for the planned endpoint.",
+                )
+                if self.lookahead
+                else RULES
+            )
             + "\nPROFILE: "
             + self.profile.help
             + "\nBUTTONS: "
@@ -424,7 +490,15 @@ class Policy:
                     self._invalidate("observation timeout")
                 elif self.paused:
                     phase = "PAUSED"
-                elif self.executing:
+                elif self.executing and (not self.forecast or self.pending):
+                    # Keep cancellation reachable while the candidate waits for a receipt.
+                    if self.pending and now >= self.pending.expires:
+                        self.log(
+                            "discard", id=self.pending.id, reason="expired forecast"
+                        )
+                        self.pending = None
+                        self.forecast = None
+                        self.round_gen += 1
                     phase = "MOVING"
                 elif self.pending:
                     if now >= self.pending.expires:
@@ -444,6 +518,7 @@ class Policy:
                     seen = self.round_gen
                 if waiting and (waiting["revision"] != revision or phase != "READY"):
                     waiting = None
+                forecast = self.forecast
                 prev = self.previous
                 if phase == "READY" and prior != "READY":
                     self.ticket += 1
@@ -465,7 +540,14 @@ class Policy:
                         phase_frame = frame_no
                 prior = phase
             if draw:
-                image, zones = board(self.profile, obs, phase, self.ticket, prev)
+                image, zones = board(
+                    self.profile,
+                    obs,
+                    phase,
+                    self.ticket,
+                    prev,
+                    predicting=bool(forecast),
+                )
                 if (
                     revision != self.steering
                     or seen != self.round_gen
@@ -508,7 +590,7 @@ class Policy:
             if (
                 phase == "READY"
                 and not sent
-                and now - settle > 0.16
+                and now - settle >= self.settle_seconds
                 and link.last_encoded >= phase_frame
             ):
                 # Anchor clicks to a frame handed to RTP, not a newer unsent observation.
@@ -519,6 +601,12 @@ class Policy:
                 sent = True
                 anchor, pic, buttons, packet = delivered
                 text = f"READY {self.ticket}. Latest receipt: {prev}. Check the current images. Choose one click for your goal."
+                if forecast:
+                    text = (
+                        f"READY {self.ticket}. Motion in progress: {forecast[1]}. "
+                        "Predict ONE next click from the expected endpoint. "
+                        "Do not repeat travel already underway. Execution waits for verification."
+                    )
                 if link.streaming and (failures or self.correction):
                     text += " Active instruction: " + (self.correction or self.goal)
                     text += " Recent feedback: " + str(list(self.history)[-5:])
@@ -534,9 +622,11 @@ class Policy:
                     "zones": buttons,
                     "packet": packet,
                     "when": when,
+                    "parent": forecast[0] if forecast else None,
                 }
                 self.log(
                     "invite",
+                    parent=waiting["parent"],
                     ticket=self.ticket,
                     packet=packet,
                     tick=anchor.seq,
@@ -574,7 +664,7 @@ class Policy:
                 ):
                     self.log("discard", reason="generation")
                     continue
-                if self.executing:
+                if self.executing and (not self.forecast or self.pending):
                     if ev.at < self.began or phase != "MOVING" or not link.streaming:
                         continue
                     hit = resolve(current[2], ev.x, ev.y)
@@ -594,6 +684,14 @@ class Policy:
                 hit = resolve(waiting["zones"], ev.x, ev.y)
                 if not hit:
                     self.log("discard", reason="outside", ticket=self.ticket)
+                    # A completed image request has no follow-up clicks.
+                    if not link.streaming:
+                        waiting = None
+                        prior = ""
+                        failures += 1
+                        if failures >= 4:
+                            self.log("limit", why="invalid clicks")
+                            return
                     continue
                 expiry = anchor.captured + self.profile.max_age
                 if time.monotonic() + 0.04 >= expiry:
@@ -611,6 +709,16 @@ class Policy:
                         return
                     continue
                 name, cam, xy = hit
+                if name == "cancel":
+                    self._invalidate("model cancel")
+                    self.round_gen += 1
+                    continue
+                if waiting["parent"] and name == "done":
+                    self.log("discard", reason="finish needs fresh observation")
+                    self.forecast = None
+                    waiting = None
+                    prior = ""
+                    continue
                 if cam and self._changed(anchor, cam, xy):
                     self.log("discard", reason="target changed")
                     waiting = None
@@ -637,6 +745,7 @@ class Policy:
                 self.phase = "QUEUED"
                 self.log(
                     "decision",
+                    parent=waiting["parent"],
                     id=a.id,
                     epoch=self.epoch,
                     ticket=self.ticket,

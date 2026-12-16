@@ -54,7 +54,7 @@ def resolve(regions, x, y):
     return None
 
 
-def board(profile, obs, phase, step, last):
+def board(profile, obs, phase, step, last, *, predicting=False):
     im = Image.new("RGB", (1280, 720), "#0d1824")
     g = ImageDraw.Draw(im)
 
@@ -71,7 +71,10 @@ def board(profile, obs, phase, step, last):
     text(
         16,
         27,
-        "RUA   /   " + phase + "   " + str(step),
+        "RUA   /   "
+        + ("READY NEXT" if predicting and phase == "READY" else phase)
+        + "   "
+        + str(step),
         22,
         "#85e8c7" if phase == "READY" else "#ffbf6e",
         340,
@@ -121,7 +124,7 @@ def board(profile, obs, phase, step, last):
         text(985, t + 25, label, 18, "#fff" if enabled else "#70879b", 268)
         if enabled:
             zones.append(Region(key, rect))
-    if phase == "MOVING":
+    if phase == "MOVING" or predicting:
         rect = (970, 616, 1263, 677)
         g.rounded_rectangle(rect, 10, fill="#aa4c39")
         text(994, 646, "Cancel motion", 20)
