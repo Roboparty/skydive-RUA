@@ -43,6 +43,8 @@ class Profile:
     patch_threshold: float | None = None
     direct: bool = False
     z_steps_mm: tuple[int, ...] = ()
+    target_z_mm: tuple[int, ...] = ()
+    idle_seconds: float | None = None
 
     def __post_init__(self):
         if (
@@ -53,14 +55,27 @@ class Profile:
             )
         ):
             raise ValueError("invalid direct settings")
+        if self.idle_seconds is not None and (
+            type(self.idle_seconds) not in (int, float)
+            or not 0 < self.idle_seconds <= 60
+            or not self.direct
+        ):
+            raise ValueError("invalid idle interval")
+        if self.target_z_mm and (
+            not self.direct
+            or len(self.target_z_mm) != 2
+            or any(type(v) is not int for v in self.target_z_mm)
+            or not -1000 <= self.target_z_mm[0] < self.target_z_mm[1] <= 1000
+        ):
+            raise ValueError("invalid target height bounds")
         if self.z_steps_mm and not self.direct:
             raise ValueError("direct mode required")
         if self.direct and (
             len(self.clickable) > 1
-            or any(c.name in ("move_xy", "move_z") for c in self.controls)
+            or any(c.name in ("move_xy", "move_z", "target_z") for c in self.controls)
         ):
             raise ValueError(
-                "direct mode accepts one target camera and reserves move_xy and move_z"
+                "direct mode accepts one target camera and reserves move_xy, move_z and target_z"
             )
         if self.patch_threshold is not None and not 0 < self.patch_threshold <= 1:
             raise ValueError("invalid patch limit")
@@ -82,7 +97,12 @@ class Profile:
             {c.name for c in self.controls}
         ) != len(self.controls):
             raise ValueError("at most eight distinct controls")
-        if not self.clickable and not self.controls and not self.z_steps_mm:
+        if (
+            not self.clickable
+            and not self.controls
+            and not self.z_steps_mm
+            and not self.target_z_mm
+        ):
             raise ValueError("no actions")
         if (
             not 0 < self.max_age <= 60

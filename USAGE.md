@@ -197,3 +197,37 @@ Use the printed loopback port and episode ID. POST JSON to `/v1/<operation>` wit
 | `reset` | With `--persistent`, pass the current episode ID and a new `goal` after completion or stop. Use the returned episode ID on all subsequent requests. |
 | `steer`, `hint` | Updated instruction in `text` |
 | `pause`, `resume`, `stop` | No additional fields |
+
+### Absolute heights and idle recovery
+
+For a simulation that can follow Cartesian targets, enable absolute Z in a direct profile. The existing relative `move_z` interface stays available only when `z_steps_mm` is configured.
+
+```python
+profile = Profile(
+    cameras=("head", "left", "right"),
+    controls=(Control("close", "Close"), Control("open", "Open")),
+    clickable=("head",),
+    direct=True,
+    target_z_mm=(3, 240),
+    idle_seconds=2.0,
+    help="Z is absolute fingertip height above the table, in millimetres.",
+)
+```
+
+The model can issue `{"action":"target_z","mm":130}`. The executor receives `action.name == "target_z"` and `action.mm == 130`. A fingertip starting at 5 mm should travel 125 mm. Reject targets outside the configured bounds and validate the entire path before moving. [Cartesian interpolation](examples/cartesian.py) illustrates waypoint IK with a fixed orientation, smooth timing and forward-kinematics checks for a simulated X5. Supply an IK solver and workspace predicate for your environment. The executor must independently enforce motion and scene limits, monitor tracking, check the motion lease and acknowledge the result.
+
+For a streaming backend, `idle_seconds` enables one reinspection hint on a pending request after an interval without successful feedback. Twice that interval triggers a fresh connection within the reconnect budget. Source expiry can trigger a reconnect earlier. Recovery only runs with fresh input, while READY and without a motion in flight. It never repeats an actuator command. The default is disabled.
+
+### Wrist feedback in the simulated X5
+
+Install the optional `wrist` extra and create one [WristTrack](examples/wrist_track.py) per arm per episode. Pass an unannotated 640 × 480 RGB wrist image, measured fingertip Z in mm, normalized jaw opening and any newly completed gripper receipt. Keep this information out of the evaluator.
+
+```python
+from examples.wrist_track import WristTrack
+
+tracks = {side: WristTrack() for side in ("left", "right")}
+# On each observation, completed is "open", "close", or None.
+estimate = tracks[side].update(wrist_rgb, height_mm, gap, completed)
+```
+
+After closure the tracker compares four textured patches between the fingers at several scales. Offsets are camera-relative pixels. Stable appearance during upward travel with a residual jaw gap suggests a held object. Repeated changes or a collapsed gap can indicate an empty grasp or slip. Low texture and occlusion can leave the estimate uncertain. The travel proxy assumes no slip and cannot certify a task. Use fresh frames after gripper changes and invalidate predictions on suspected loss.

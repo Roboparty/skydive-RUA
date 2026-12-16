@@ -22,7 +22,7 @@ from . import Control, Policy, Profile, Skydive, VisionChat
 
 def parsed_profile(data):
     fields = {**data}
-    for k in ("cameras", "clickable", "z_steps_mm"):
+    for k in ("cameras", "clickable", "z_steps_mm", "target_z_mm"):
         fields[k] = tuple(fields.get(k, ()))
     fields["controls"] = tuple(Control(**item) for item in fields.get("controls", ()))
     return Profile(**fields)
