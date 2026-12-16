@@ -9,7 +9,7 @@ import time
 import uuid
 
 from .media import Peer
-from .providers import Backend, Click, jpeg
+from .providers import Backend, Click, Command, jpeg
 from .runtime import inspect_runtime
 from .signaling import signal
 
@@ -68,7 +68,7 @@ class Skydive(Backend):
                 sdp = self.peer.offer.get(timeout=0.1)
             except queue.Empty:
                 continue
-            answer = signal(sdp, task, self.use_codex_login)
+            answer = signal(sdp, task, self.use_codex_login, direct=self.direct)
             self.peer.send({"kind": "answer", "sdp": answer})
             while (
                 not self.dead.is_set()
@@ -112,6 +112,21 @@ class Skydive(Backend):
     def command(self, cmd, at):
         kind = cmd.get("type")
         if kind in ("computer.wait", "computer.sleep", "computer.release"):
+            return True
+        if self.direct:
+            if self.blocked or at - self.sent_at > 1.0 or kind != "computer.text":
+                self.log("ignored_command", kind=kind)
+                return False
+            payload = cmd.get("text")
+            if not isinstance(payload, str) or len(payload) > 512:
+                return False
+            if self.phase == "MOVING":
+                if "".join(payload.split()) != '{"action":"cancel"}':
+                    return False
+            elif self.phase != "READY" or self.ticket is None:
+                return False
+            self.post(Command(self.epoch, at, payload, self.ticket))
+            self.ticket = None
             return True
         if (
             kind not in ("computer.move", "computer.click")

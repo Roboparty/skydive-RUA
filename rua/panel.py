@@ -112,6 +112,12 @@ def board(profile, obs, phase, step, last, *, predicting=False):
         text(652, 418, "LAST RECEIPT", 15, "#94b1cd", 280)
         text(652, 451, last, 16, w=285)
         text(652, 502, "Control is asynchronous", 16, "#94b1cd", 289)
+    if profile.direct:
+        text(970, 100, "ACTION API", 20, "#85e8c7", 282)
+        text(970, 143, "One JSON command", 18, w=290)
+        text(970, 178, "per READY request", 18, w=290)
+        text(14, 682, "Feedback    " + last, 17, "#b0d6f0", 1230)
+        return im, []
     buttons = [(c.name, c.label) for c in profile.controls] + [("done", "Finish task")]
     for i, (key, label) in enumerate(buttons):
         t = 66 + i * 60

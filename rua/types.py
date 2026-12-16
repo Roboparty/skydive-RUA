@@ -41,8 +41,27 @@ class Profile:
     max_actions: int = 80
     max_reconnects: int = 2
     patch_threshold: float | None = None
+    direct: bool = False
+    z_steps_mm: tuple[int, ...] = ()
 
     def __post_init__(self):
+        if (
+            type(self.direct) is not bool
+            or len(self.z_steps_mm) > 16
+            or any(
+                type(v) is not int or not v or abs(v) > 1000 for v in self.z_steps_mm
+            )
+        ):
+            raise ValueError("invalid direct settings")
+        if self.z_steps_mm and not self.direct:
+            raise ValueError("direct mode required")
+        if self.direct and (
+            len(self.clickable) > 1
+            or any(c.name in ("move_xy", "move_z") for c in self.controls)
+        ):
+            raise ValueError(
+                "direct mode accepts one target camera and reserves move_xy and move_z"
+            )
         if self.patch_threshold is not None and not 0 < self.patch_threshold <= 1:
             raise ValueError("invalid patch limit")
         if type(self.max_actions) is not int or type(self.max_reconnects) is not int:
@@ -63,7 +82,7 @@ class Profile:
             {c.name for c in self.controls}
         ) != len(self.controls):
             raise ValueError("at most eight distinct controls")
-        if not self.clickable and not self.controls:
+        if not self.clickable and not self.controls and not self.z_steps_mm:
             raise ValueError("no actions")
         if (
             not 0 < self.max_age <= 60
@@ -93,6 +112,7 @@ class Action:
     xy: tuple[int, int] | None
     created: float
     expires: float
+    mm: int | None = None
 
     # Simulator ticks and wall time are intentionally separate.
     def wire(self, now):
@@ -103,6 +123,7 @@ class Action:
             "name": self.name,
             "camera": self.camera,
             "xy": self.xy,
+            **({"mm": self.mm} if self.mm is not None else {}),
             "valid_for_ms": max(0, int(1000 * (self.expires - now))),
         }
 

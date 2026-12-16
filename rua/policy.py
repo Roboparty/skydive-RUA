@@ -16,6 +16,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageStat
 
+from .providers import Command
 from .panel import board, resolve
 from .types import Action, Observation
 
@@ -43,6 +44,45 @@ def patch_delta(anchor, latest, cam, xy):
         sum(ImageStat.Stat(ImageChops.difference(a.crop(rect), b.crop(rect))).mean)
         / 765
     )
+
+
+def resolve_command(profile, obs, payload):
+    """Validate exactly one action against the active profile and original camera."""
+
+    def unique(items):
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate field")
+        return dict(items)
+
+    if isinstance(payload, str):
+        if len(payload) > 512:
+            return None
+        try:
+            payload = json.loads(payload, object_pairs_hook=unique)
+        except (ValueError, RecursionError):
+            return None
+    if not isinstance(payload, dict):
+        return None
+    name = payload.get("action")
+    if not isinstance(name, str):
+        return None
+    if set(payload) == {"action"} and name in (
+        "cancel",
+        "done",
+        *(c.name for c in profile.controls),
+    ):
+        return name, None, None, None
+    if name == "move_z" and set(payload) == {"action", "mm"}:
+        mm = payload["mm"]
+        if type(mm) is int and mm in profile.z_steps_mm:
+            return name, None, None, mm
+    if name == "move_xy" and set(payload) == {"action", "x", "y"} and profile.clickable:
+        cam = profile.clickable[0]
+        x, y = payload["x"], payload["y"]
+        w, h = obs.images[cam].size
+        if type(x) is int and type(y) is int and 0 <= x < w and 0 <= y < h:
+            return name, cam, (x, y), None
+    return None
 
 
 class Journal:
@@ -83,6 +123,7 @@ class Policy:
         self.lookahead = lookahead
         self.profile = profile
         self.backend = backend
+        self.backend.direct = profile.direct
         self.output = Path(output)
         self.record = record
         self.lock = threading.RLock()
@@ -369,6 +410,36 @@ class Policy:
             return True
 
     def _prompt(self):
+        if self.profile.direct:
+            spec = (
+                'One JSON object per READY. {"action":"NAME"} where NAME is '
+                + ", ".join(
+                    c.name + " (" + c.label + ")" for c in self.profile.controls
+                )
+                + ", done (only after visual success), cancel (stop current motion)."
+            )
+            if self.profile.clickable:
+                spec += (
+                    ' {"action":"move_xy","x":X,"y":Y} integer pixels in original '
+                    + self.profile.clickable[0]
+                    + " camera, not composite."
+                )
+            if self.profile.z_steps_mm:
+                spec += (
+                    ' {"action":"move_z","mm":N} N in '
+                    + str(list(self.profile.z_steps_mm))
+                    + "."
+                )
+            return (
+                "GOAL: "
+                + self.goal
+                + "\n"
+                + spec
+                + "\n"
+                + self.profile.help
+                + "\nUse images as observations only. READY NEXT predicts one action after the current endpoint. Correct errors using feedback.\nLatest correction: "
+                + (self.correction or "none")
+            )
         return (
             "GOAL: "
             + self.goal
@@ -600,13 +671,19 @@ class Policy:
                     continue
                 sent = True
                 anchor, pic, buttons, packet = delivered
-                text = f"READY {self.ticket}. Latest receipt: {prev}. Check the current images. Choose one click for your goal."
+                unit = "JSON action" if self.profile.direct else "click"
+                text = f"READY {self.ticket}. Latest receipt: {prev}. Check the current images. Choose one {unit} for your goal."
                 if forecast:
                     text = (
                         f"READY {self.ticket}. Motion in progress: {forecast[1]}. "
-                        "Predict ONE next click from the expected endpoint. "
+                        f"Predict ONE next {unit} from the expected endpoint. "
                         "Do not repeat travel already underway. Execution waits for verification."
                     )
+                if self.profile.direct:
+                    text += f" State: {anchor.status}."
+                    if self.profile.clickable:
+                        w, h = anchor.images[self.profile.clickable[0]].size
+                        text += f" Source pixels x=0..{w - 1}, y=0..{h - 1}."
                 if link.streaming and (failures or self.correction):
                     text += " Active instruction: " + (self.correction or self.goal)
                     text += " Recent feedback: " + str(list(self.history)[-5:])
@@ -664,10 +741,17 @@ class Policy:
                 ):
                     self.log("discard", reason="generation")
                     continue
+                if isinstance(ev, Command) != self.profile.direct:
+                    self.log("discard", reason="wrong output mode")
+                    continue
                 if self.executing and (not self.forecast or self.pending):
                     if ev.at < self.began or phase != "MOVING" or not link.streaming:
                         continue
-                    hit = resolve(current[2], ev.x, ev.y)
+                    hit = (
+                        resolve_command(self.profile, obs, ev.payload)
+                        if self.profile.direct
+                        else resolve(current[2], ev.x, ev.y)
+                    )
                     if hit and hit[0] == "cancel":
                         self._invalidate("model cancel")
                     else:
@@ -681,11 +765,22 @@ class Policy:
                     self.log("discard", reason="unsolicited")
                     continue
                 anchor = waiting["anchor"]
-                hit = resolve(waiting["zones"], ev.x, ev.y)
+                mm = None
+                if self.profile.direct:
+                    parsed = resolve_command(self.profile, anchor, ev.payload)
+                    hit = parsed[:3] if parsed else None
+                    if parsed:
+                        mm = parsed[3]
+                else:
+                    hit = resolve(waiting["zones"], ev.x, ev.y)
                 if not hit:
-                    self.log("discard", reason="outside", ticket=self.ticket)
+                    self.log(
+                        "discard",
+                        reason="invalid action" if self.profile.direct else "outside",
+                        ticket=self.ticket,
+                    )
                     # A completed image request has no follow-up clicks.
-                    if not link.streaming:
+                    if not link.streaming or self.profile.direct:
                         waiting = None
                         prior = ""
                         failures += 1
@@ -740,6 +835,7 @@ class Policy:
                     xy,
                     time.monotonic(),
                     expiry,
+                    mm,
                 )
                 self.pending = a
                 self.phase = "QUEUED"
@@ -755,7 +851,8 @@ class Policy:
                     name=name,
                     camera=cam,
                     xy=xy,
-                    raw=[ev.x, ev.y],
+                    mm=mm,
+                    raw=None if self.profile.direct else [ev.x, ev.y],
                     packet=waiting["packet"],
                     delay_ms=round((ev.at - waiting["when"]) * 1000, 2),
                     age_ms=round((a.created - anchor.captured) * 1000, 2),

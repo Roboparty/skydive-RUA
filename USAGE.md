@@ -70,6 +70,38 @@ For a continuous transport, set `streaming = True`, update `last_encoded` when a
 
 The [stage implementation](examples/pads.py) shows the complete execution loop. This software is intended for simulation. It has not been validated for physical robot control.
 
+### Direct actions
+
+Set `direct=True` on a Python profile or use the [example HTTP profile](examples/direct.json). The camera view has no interactive buttons in this mode. The default profile still expects clicks.
+
+```python
+from rua import Control, Policy, Profile, VisionChat
+
+profile = Profile(
+    cameras=("head", "left", "right"),
+    controls=(Control("open", "Open fingers"), Control("close", "Close fingers")),
+    help="Target the head image. Positive Z moves up. Units are millimetres.",
+    clickable=("head",),
+    direct=True,
+    z_steps_mm=(-40, -10, -3, 3, 10, 40),
+)
+policy = Policy(profile, VisionChat(), lookahead=True)
+```
+
+Each READY accepts one JSON object. Use the same executor loop as below. The simulator implements the named actions, validates reachability and owns motion limits.
+
+| Model output | Executor contract |
+| --- | --- |
+| `{"action":"close"}` | A name declared in controls, without extra fields |
+| `{"action":"move_xy","x":220,"y":180}` | `action.xy` gives integer pixels in the original target camera, with origin at the top left. Set one target in `clickable` to enable it. |
+| `{"action":"move_z","mm":-10}` | `action.mm` is a signed integer from the configured allowlist. Omit the list to disable Z commands. |
+| `{"action":"done"}` | Request termination after observation. The task judge decides success. |
+| `{"action":"cancel"}` | Invalidate ongoing motion and pending work. |
+
+A speculative command must pass the same checks. A predicted finish is discarded until a fresh decision. The profile rejects action arrays, unknown names, duplicate JSON keys, extra arguments and out-of-bounds coordinates. The HTTP action result includes `mm` only for a height change.
+
+Vision chat requests one JSON object. A `VisionCallback` in direct mode returns a dictionary or JSON string. A custom backend posts `Command(epoch, at, payload, ticket)`. Skydive uses the text event as a data channel. The adapter never forwards that text to a desktop, keyboard or shell.
+
 ### One-step prediction
 
 Prediction is opt-in. The executor supplies a planned endpoint while the current action is moving and verifies the measured outcome before it accepts the next command.

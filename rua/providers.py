@@ -25,6 +25,14 @@ class Click:
     ticket: int | None = None
 
 
+@dataclass(frozen=True)
+class Command:
+    epoch: int
+    at: float
+    payload: object
+    ticket: int | None
+
+
 def sha(b):
     return hashlib.sha256(b).hexdigest()
 
@@ -37,6 +45,7 @@ def jpeg(im):
 
 class Backend:
     streaming = False
+    direct = False
 
     def __init__(self):
         self.interrupt = threading.Event()
@@ -72,7 +81,7 @@ class Backend:
 
 
 class VisionCallback(Backend):
-    """Wrap a blocking provider SDK. predict(task, turn, panel) returns pixel (x,y)."""
+    """Wrap a blocking SDK returning a pixel pair or a direct action object."""
 
     def __init__(self, predict):
         super().__init__()
@@ -83,7 +92,12 @@ class VisionCallback(Backend):
 
         def work():
             try:
-                x, y = self.predict(task, text, im.copy())
+                result = self.predict(task, text, im.copy())
+                if self.direct:
+                    if not dead.is_set():
+                        self.post(Command(epoch, time.monotonic(), result, ticket))
+                    return
+                x, y = result
                 if (
                     type(x) is not int
                     or type(y) is not int
@@ -149,12 +163,12 @@ class VisionChat(Backend):
         def work():
             conn = None
             try:
-                ins = (
-                    task
-                    + "\n"
-                    + text
-                    + '\nReturn only a JSON object with integer fields "x" and "y" in absolute 1280 x 720 panel pixels.'
+                instruction = (
+                    "Return only one JSON action object."
+                    if self.direct
+                    else 'Return only a JSON object with integer fields "x" and "y" in absolute 1280 x 720 panel pixels.'
                 )
+                ins = f"{task}\n{text}\n{instruction}"
                 data = "data:image/jpeg;base64," + base64.b64encode(jpeg(im)).decode()
                 body = json.dumps(
                     {
@@ -202,10 +216,15 @@ class VisionChat(Backend):
                         or {}
                     ).get("reasoning_tokens"),
                 )
-                answer = json.loads(response["choices"][0]["message"]["content"])
+                content = response["choices"][0]["message"]["content"]
                 if not dead.is_set() and not r.will_close:
                     pool.put(conn)
                     conn = None
+                if self.direct:
+                    if not dead.is_set():
+                        self.post(Command(g, time.monotonic(), content, ticket))
+                    return
+                answer = json.loads(content)
                 x, y = answer["x"], answer["y"]
                 if (
                     type(x) != int

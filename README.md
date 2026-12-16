@@ -24,9 +24,13 @@ A robot can move while its vision model is still deciding where to click. RUA ke
 
 The [Go service](service/main.go) sends the simulated panel over WebRTC. The [Python controller](rua/skydive.py) turns structured model commands into bounded actions. No Freefall executable is required. In the [second replay](docs/steer.mp4), the operator changes the goal during motion. The robot cancels its first move, presses yellow and green, then lifts clear. See [development results, including failed runs](docs/transport.md#development-evidence).
 
+## Direct actions
+
+Enable [JSON commands](USAGE.md#direct-actions) to remove the buttons. The model can select a named action, specify a camera target or choose a signed height change. The same one-step prediction and executor checks apply to Skydive and vision chat.
+
 ## Asynchronous control
 
-Python and loopback HTTP support [optional one-step prediction](USAGE.md#one-step-prediction). While one motion runs, the model can propose the next click. The executor verifies the actual endpoint before releasing the candidate. Connect Skydive, an OpenAI-compatible vision chat endpoint, or a provider SDK through `VisionCallback`.
+Python and loopback HTTP support [optional one-step prediction](USAGE.md#one-step-prediction). While one motion runs, the model can propose the next action. The executor verifies the actual endpoint before releasing the candidate. Connect Skydive, an OpenAI-compatible vision chat endpoint, or a provider SDK through `VisionCallback`.
 
 ## Code
 

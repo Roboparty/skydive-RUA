@@ -1,0 +1,16 @@
+{
+  "cameras": ["head", "left", "right"],
+  "clickable": ["head"],
+  "direct": true,
+  "z_steps_mm": [-40, -10, -3, 3, 10, 40],
+  "controls": [
+    {"name": "left", "label": "Select left arm"},
+    {"name": "right", "label": "Select right arm"},
+    {"name": "vertical", "label": "Point tool down"},
+    {"name": "cw", "label": "Twist CW 15 deg"},
+    {"name": "ccw", "label": "Twist CCW 15 deg"},
+    {"name": "open", "label": "Open fingers"},
+    {"name": "close", "label": "Close fingers"}
+  ],
+  "help": "Select an arm first. move_xy targets the head image at constant height. Positive Z moves up. The two wrist images are read-only."
+}
