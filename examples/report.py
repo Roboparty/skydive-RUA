@@ -22,13 +22,13 @@ def summarize(root):
         path = folder / "events.jsonl"
         if not path.exists():
             continue
-        rows = [json.loads(s) for s in path.read_text(encoding="utf8").splitlines()]
+        rows = [json.loads(s) for s in path.read_text(encoding="utf8").splitlines() if s.strip()]
 
         def select(event, rows=rows):
             return [x for x in rows if x["event"] == event]
 
         result = folder / "result.json"
-        r = json.loads(result.read_text()) if result.is_file() else {}
+        r = json.loads(result.read_text(encoding="utf8")) if result.is_file() else {}
         d = {x["id"]: x for x in select("decision")}
         dispatch = {x["id"]: x["t"] for x in select("dispatch")}
         ack = {x["id"]: x for x in select("receipt")}

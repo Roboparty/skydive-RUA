@@ -17,10 +17,11 @@ from rua.panel import font
 def replay(run, out):
     if not any(run.glob("rgb-*.jpg")):
         raise ValueError("No camera frames found. Run examples.pads with --record.")
-    result = json.loads((run / "result.json").read_text())
+    result = json.loads((run / "result.json").read_text(encoding="utf8"))
     events = [
         json.loads(s)
         for s in (run / "events.jsonl").read_text(encoding="utf8").splitlines()
+        if s.strip()
     ]
     t0 = next(x["t"] for x in events if x["event"] == "connected")
     ticks = np.atleast_2d(np.loadtxt(run / "ticks.csv", delimiter=","))

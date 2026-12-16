@@ -134,6 +134,8 @@ def serve(policy, key, port=0, *, persistent=False):
                 if not 0 < n <= 16000000:
                     raise ValueError("payload")
                 req = json.loads(self.rfile.read(n))
+                if not isinstance(req, dict):
+                    raise ValueError("expected JSON object")
                 op = self.path[4:]
                 if op == "action" and "wait_ms" in req:
                     ms = req["wait_ms"]
@@ -157,7 +159,9 @@ def serve(policy, key, port=0, *, persistent=False):
                 return self.reply(400, {"error": "invalid request or receipt"})
             self.reply(200, {"result": value})
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    return server
 
 
 def main(argv=None):
@@ -174,6 +178,7 @@ def main(argv=None):
     ap.add_argument("--goal", required=True)
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--provider", choices=["vision", "skydive"], required=True)
+    ap.add_argument("--vision-timeout", type=float)
     ap.add_argument(
         "--persistent",
         action="store_true",
@@ -185,7 +190,7 @@ def main(argv=None):
             parsed_profile(json.loads(args.profile.read_text(encoding="utf-8-sig"))),
             Skydive(use_codex_login=args.use_codex_login)
             if args.provider == "skydive"
-            else VisionChat(),
+            else VisionChat(timeout=args.vision_timeout),
             lookahead=args.lookahead,
             settle_seconds=args.settle_seconds,
         ) as pi,
