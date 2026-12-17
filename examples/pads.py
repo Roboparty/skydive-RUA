@@ -260,11 +260,20 @@ def main(args):
     backend = (
         Skydive(use_codex_login=args.use_codex_login)
         if args.provider == "skydive"
-        else {"local": ColorBackend, "vision": VisionChat}[args.provider]()
+        else ColorBackend()
+        if args.provider == "local"
+        else VisionChat(timeout=args.vision_timeout)
     )
     print(f"Backend: {type(backend).__name__} | run: {args.name}", flush=True)
+    prof_kw = {"patch_threshold": args.patch_threshold}
+    if args.max_age is not None:
+        prof_kw["max_age"] = args.max_age
+    if args.inference_timeout is not None:
+        prof_kw["inference_timeout"] = args.inference_timeout
+    if args.action_timeout is not None:
+        prof_kw["action_timeout"] = args.action_timeout
     pi = Policy(
-        replace(PROFILE, patch_threshold=args.patch_threshold),
+        replace(PROFILE, **prof_kw),
         backend=backend,
         record=args.record,
     )
@@ -293,6 +302,7 @@ def main(args):
     n = 0
     rows = []
     done = False
+    elapsed = 0.0
     try:
         if not pi.connected.is_set():
             logs = [
@@ -365,7 +375,7 @@ def main(args):
         "retracted": bool(d.qpos[-1] > -0.003),
         "moves": pi.actions,
     }
-    (folder / "result.json").write_text(json.dumps(result, indent=2))
+    (folder / "result.json").write_text(json.dumps(result, indent=2), encoding="utf8")
     print(folder, result)
     if not (result["passed"] and result["finished_by_model"]):
         raise SystemExit(1)
@@ -392,6 +402,10 @@ def cli(argv=None):
     )
     ap.add_argument("--retarget", help="replace instruction mid-motion")
     ap.add_argument("--patch-threshold", type=float)
+    ap.add_argument("--max-age", type=float)
+    ap.add_argument("--inference-timeout", type=float)
+    ap.add_argument("--action-timeout", type=float)
+    ap.add_argument("--vision-timeout", type=float)
     ap.add_argument("--limit", type=float, default=85)
     main(ap.parse_args(argv))
 

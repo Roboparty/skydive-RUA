@@ -391,6 +391,7 @@ class Policy:
                 return False
             if not self.executing or action_id != self.executing.id:
                 raise ValueError("foreign or not dispatched")
+            was_revoked = self.revoked
             self.valid(action_id)
             a = self.executing
             self.accepted[a.id] = (result, detail)
@@ -438,7 +439,7 @@ class Policy:
             self.executing = None
             if self.pending:
                 self._wake()
-            if result == "completed" and a.name == "done" and not self.revoked:
+            if result == "completed" and a.name == "done" and not was_revoked:
                 self.stop_event.set()
                 self._wake()
             return True
@@ -759,6 +760,15 @@ class Policy:
                     if self.profile.clickable:
                         w, h = anchor.images[self.profile.clickable[0]].size
                         text += f" Source pixels x=0..{w - 1}, y=0..{h - 1}."
+                elif buttons:
+                    zone_desc = []
+                    for z in buttons:
+                        l, t, r, b = z.rect
+                        if z.cam is not None:
+                            zone_desc.append(f"{z.cam}_view=x[{l}..{r - 1}],y[{t}..{b - 1}]")
+                        else:
+                            zone_desc.append(f"{z.key}=({(l + r) // 2},{(t + b) // 2})")
+                    text += " Valid 1280x720 click targets: " + ", ".join(zone_desc) + "."
                 if link.streaming and (failures or self.correction):
                     text += " Active instruction: " + (self.correction or self.goal)
                     text += " Recent feedback: " + str(list(self.history)[-5:])
@@ -860,10 +870,16 @@ class Policy:
                 else:
                     hit = resolve(waiting["zones"], ev.x, ev.y)
                 if not hit:
+                    raw_ev = (
+                        str(ev.payload)[:120]
+                        if self.profile.direct
+                        else [ev.x, ev.y]
+                    )
                     self.log(
                         "discard",
                         reason="invalid action" if self.profile.direct else "outside",
                         ticket=self.ticket,
+                        raw=raw_ev,
                     )
                     # A completed image request has no follow-up clicks.
                     if not link.streaming or self.profile.direct:
@@ -881,6 +897,8 @@ class Policy:
                         reason="old observation",
                         ticket=self.ticket,
                         delay_ms=round((ev.at - waiting["when"]) * 1000, 2),
+                        age_ms=round((time.monotonic() - anchor.captured) * 1000, 2),
+                        max_age_ms=round(self.profile.max_age * 1000, 2),
                     )
                     waiting = None
                     prior = ""

@@ -8,8 +8,10 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import os
 import queue
+import re
 import threading
 import time
 import urllib.parse
@@ -115,11 +117,92 @@ class VisionCallback(Backend):
     def close(self):
         self.dead.set()
 
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def _content_to_text(content):
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text", "")))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "\n".join(parts)
+    if isinstance(content, str):
+        return content
+    raise ValueError("unsupported message content")
+
+
+def _iter_chunk_dicts(content):
+    """Yield (cleaned_text, [(dict_obj, raw_slice), ...]) across fenced blocks then prose."""
+    cleaned = _THINK_RE.sub("", _content_to_text(content)).strip()
+    candidates = [m.group(1).strip() for m in _FENCE_RE.finditer(cleaned)]
+    candidates.append(cleaned)
+    decoder = json.JSONDecoder()
+    for chunk in candidates:
+        found = []
+        i, n = 0, len(chunk)
+        while i < n:
+            idx = chunk.find("{", i)
+            if idx < 0:
+                break
+            try:
+                obj, end = decoder.raw_decode(chunk, idx)
+            except json.JSONDecodeError:
+                i = idx + 1
+            else:
+                if isinstance(obj, dict):
+                    found.append((obj, chunk[idx:end]))
+                i = end
+        yield cleaned, found
+
+
+def extract_json_text(content):
+    """Strip <think> blocks / markdown fences and extract the last JSON object slice."""
+    cleaned = ""
+    for cleaned, found in _iter_chunk_dicts(content):
+        if found:
+            return found[-1][1]
+    return cleaned
+
+
+def parse_click_json(content, width=1280, height=720):
+    """Extract integer (x, y) pixel coordinates from a VLM text or content-list reply."""
+    found = None
+    for _, dicts in _iter_chunk_dicts(content):
+        pts = [obj for obj, _ in dicts if "x" in obj and "y" in obj]
+        if pts:
+            found = pts[-1]
+            break
+    if found is None:
+        raise ValueError("no JSON coordinate object in response")
+    raw_x, raw_y = found["x"], found["y"]
+    if isinstance(raw_x, bool) or isinstance(raw_y, bool):
+        raise ValueError("boolean coordinate")
+    if not isinstance(raw_x, (int, float)) or not isinstance(raw_y, (int, float)):
+        raise ValueError("non-numeric coordinate")
+    if not (math.isfinite(raw_x) and math.isfinite(raw_y)):
+        raise ValueError("non-finite coordinate")
+    x, y = int(round(raw_x)), int(round(raw_y))
+    if not (0 <= x < width and 0 <= y < height):
+        raise ValueError("point out of bounds")
+    return x, y
+
 
 class VisionChat(Backend):
     """Image+text chat adapter. Remote URLs require HTTPS."""
 
-    def __init__(self, base_url=None, model=None, api_key=None, *, options=None):
+    def __init__(
+        self,
+        base_url=None,
+        model=None,
+        api_key=None,
+        *,
+        options=None,
+        timeout=None,
+    ):
         super().__init__()
         if options is None:
             options = json.loads(os.getenv("VISION_OPTIONS", "{}"))
@@ -142,6 +225,28 @@ class VisionChat(Backend):
         ):
             raise ValueError("HTTPS required")
         self.key = os.getenv("VISION_API_KEY", "") if api_key is None else api_key
+        raw_to = (os.getenv("VISION_TIMEOUT") or "15") if timeout is None else timeout
+        self.timeout = float(raw_to)
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("invalid timeout")
+        self._stats_lock = threading.Lock()
+        self.calls = 0
+        self.errors = 0
+        self.parse_errors = 0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+        self.total_tokens = 0
+
+    def stats(self):
+        with self._stats_lock:
+            return {
+                "calls": self.calls,
+                "errors": self.errors,
+                "parse_errors": self.parse_errors,
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "total_tokens": self.total_tokens,
+            }
 
     def connect(self, task, epoch, log):
         super().connect(task, epoch, log)
@@ -196,7 +301,9 @@ class VisionChat(Backend):
                         if self.u.scheme == "https"
                         else http.client.HTTPConnection
                     )
-                    conn = factory(self.u.hostname, self.u.port, timeout=15)
+                    conn = factory(self.u.hostname, self.u.port, timeout=self.timeout)
+                with self._stats_lock:
+                    self.calls += 1
                 started = time.monotonic()
                 conn.request(
                     "POST", self.u.path.rstrip("/") + "/chat/completions", body, h
@@ -216,25 +323,49 @@ class VisionChat(Backend):
                         or {}
                     ).get("reasoning_tokens"),
                 )
-                content = response["choices"][0]["message"]["content"]
+                usage = response.get("usage") or {}
+                if isinstance(usage, dict):
+                    pt = int(usage.get("prompt_tokens") or 0)
+                    ct = int(usage.get("completion_tokens") or 0)
+                    tt = int(usage.get("total_tokens") or (pt + ct))
+                    with self._stats_lock:
+                        self.prompt_tokens += pt
+                        self.completion_tokens += ct
+                        self.total_tokens += tt
+                content = response["choices"][0]["message"].get("content")
                 if not dead.is_set() and not r.will_close:
                     pool.put(conn)
                     conn = None
                 if self.direct:
-                    if not dead.is_set():
-                        self.post(Command(g, time.monotonic(), content, ticket))
+                    try:
+                        cleaned = extract_json_text(content)
+                    except ValueError as pexc:
+                        with self._stats_lock:
+                            self.parse_errors += 1
+                        log("api_parse_error", reason=str(pexc), ticket=ticket, epoch=g)
+                        return
+                    if not dead.is_set() and not self.interrupt.is_set():
+                        self.post(Command(g, time.monotonic(), cleaned, ticket))
                     return
-                answer = json.loads(content)
-                x, y = answer["x"], answer["y"]
-                if (
-                    type(x) != int
-                    or type(y) != int
-                    or not (0 <= x < 1280 and 0 <= y < 720)
-                ):
-                    raise ValueError("invalid point")
-                if not dead.is_set():
+                try:
+                    x, y = parse_click_json(content, im.width, im.height)
+                except ValueError as pexc:
+                    with self._stats_lock:
+                        self.parse_errors += 1
+                    snippet = " ".join(str(content or "").splitlines())[:120]
+                    log(
+                        "api_parse_error",
+                        reason=str(pexc),
+                        snippet=snippet,
+                        ticket=ticket,
+                        epoch=g,
+                    )
+                    return
+                if not dead.is_set() and not self.interrupt.is_set():
                     self.post(Click(g, time.monotonic(), x, y, ticket))
             except Exception as exc:  # noqa: BLE001 - fail closed at the worker boundary
+                with self._stats_lock:
+                    self.errors += 1
                 log("api_error", kind=type(exc).__name__, ticket=ticket, epoch=g)
                 dead.set()
             finally:
