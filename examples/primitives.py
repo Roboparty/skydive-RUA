@@ -92,7 +92,11 @@ def follow_samples(start, velocity, height, ticks, gap, desired):
 
 
 class Program:
-    def __init__(self, ops, *, optimize_parameters=False):
+    def __init__(self, ops, *, optimize_parameters=False, history=None):
+        if history is not None and optimize_parameters:
+            raise ValueError("choose either live tracking or numerical refinement")
+        self.history = history
+        self.tracking_log = {}
         self.optimize_parameters = optimize_parameters
         self.revisions = []
         self.ops = validate(ops)
@@ -101,6 +105,11 @@ class Program:
         self.start = None
         self.events = []
         self.last_tick = -1
+
+    @property
+    def tail(self):
+        """Name the final primitive only after its path has been planned."""
+        return self.current[0] if self.index == len(self.ops) else None
 
     def step(self, s, scene, state, t, kin):
         """Advance by one tick. Caller enforces lease and aborts on ValueError."""
@@ -115,6 +124,15 @@ class Program:
             raise ValueError("non-monotone control tick")
         self.last_tick = t
         if s.remaining:
+            if (
+                self.history is not None
+                and self.current
+                and self.current[0] in ("xy", "pixel")
+            ):
+                event = {}
+                self.history.refine(s, state, t, event, kin)
+                if event:
+                    self.tracking_log[t] = event
             return False
         if self.index == len(self.ops):
             return True
@@ -197,6 +215,21 @@ class Program:
                     raise ValueError("missed crossing")
                 scene.velocity = (v.copy(), t)
             else:
+                if (
+                    self.history is not None
+                    and args[2] != 0
+                    and p[2] > TABLE + 0.05
+                    and 0 <= t - last <= 3
+                ):
+                    fresh = scene.motion[1]
+                    if (
+                        np.linalg.norm(fresh - v) < 0.0015
+                        and np.linalg.norm(fresh) < 0.008
+                    ):
+                        self.tracking_log[t] = {
+                            "velocity_delta": (0.4 * (fresh - v)).tolist()
+                        }
+                        v = 0.6 * v + 0.4 * fresh
                 arm = s.side + "_arm_joint_state"
                 jaw = s.side + "_ee_joint_state"
                 start = p.copy()
@@ -236,6 +269,10 @@ class Program:
                     s.start(state, "target_z", None, args[0])
             else:
                 goal = world(*args) if op == "pixel" else np.array(args) * 0.001
+                if self.history is not None:
+                    goal = self.history.commit(
+                        self.index, goal, self.tracking_log.setdefault(t, {}), t
+                    )
                 if np.linalg.norm(goal - p[:2]) > 0.002:
                     s.start(state, "move_xy", (0, 0), target=goal)
         else:

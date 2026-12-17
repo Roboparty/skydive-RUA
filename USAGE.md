@@ -295,6 +295,70 @@ The simulator owns the low-level adapter. Call `program.step(servo, scene, state
 
 Follow interpolates only the requested height and jaw opening while moving at the selected velocity. A cross latch lasts at most 60 ticks. Match and cross have bounded waits. No automatic grasp, lift, push strategy or home action is appended. Validate all platform-specific constraints before use. This example has only been exercised in simulation.
 
+### Overlap two batches and track a moving surface
+
+This opt-in simulation example has three modes. Use the original Composer with
+lookahead disabled for A. For B, enable lookahead and add an
+[endpoint window](examples/stream_control.py). For C, also add
+[RGB-D tracking](examples/tracking.py). One complete Skydive command contains
+a batch. The next batch can arrive while the last motion is running.
+The transport does not expose partial JSON tokens.
+
+```python
+from examples.stream_control import EndpointWindow
+from examples.tracking import TargetHistory
+
+# Create both objects after each reset. Use Policy(..., lookahead=True).
+window = EndpointWindow()
+history = TargetHistory()
+
+# Every tick, including idle ticks, before polling for another action.
+scene.belt(depth, rgb, tick)
+history.observe(scene, tick)
+
+# When policy.poll() returns a validated run action, once per batch.
+program = history.program(backend.claim(action), action.frame, kin, scene.eye)
+# In B, use Program(backend.claim(action)) instead.
+```
+
+Use the same tick identifiers for history and policy observations. The last
+150 ticks are retained. A missing source frame rejects the batch. Measure
+the simulated tip position in metres and rotation as a 3×3 matrix, both
+NumPy arrays. During execution, after the ordinary lease and error checks,
+the adapter can request a successor as follows.
+
+```python
+complete = program.step(servo, scene, state, tick, kin)
+packet = {
+    "side": servo.side, "state": state, "active": action.id,
+    "tail": program.tail, "remaining": len(servo.remaining),
+    "target": servo.remaining[-1] if servo.remaining else None,
+}
+window.observe(tick, capture_time_seconds)
+if not complete:
+    window.offer(policy, action.id, packet, kin.measured, kin.TABLE)
+    # Apply one checked setpoint and get a new observation.
+else:
+    verified = window.verify(action.id, "completed", packet, kin.measured)
+    policy.feedback(action.id, "completed", endpoint_ok=verified)
+```
+
+On failure, call `window.verify` with the failure status to clear the
+prediction before sending the failure receipt. A prediction is admitted
+only for the same action and arm, within 6 mm and 4° of the predicted
+endpoint. Contact success still requires a fresh observation.
+
+Tracking binds a unique nearby surface at the source frame and checks
+its identity again when the movement starts. Unbound coordinates retain
+their original meaning. A lost bound target rejects dispatch. In free
+space a small correction can be blended into the remaining joint path,
+with all setpoints checked before replacement. Occlusion during transit
+leaves the existing path unchanged. Inspect `program.tracking_log` for
+bindings, changes and rejections. This example inherits the fixed
+tabletop region and shape assumptions of Scene. Run it separately from
+numerical refinement. The simulator adapter remains responsible for
+collision checks, limits and cancellation.
+
 ### Optional numerical refinement
 
 Use `Program(backend.claim(action), optimize_parameters=True)` with the [primitive executor](examples/primitives.py) to opt in. Keep the default off for a control run. The same batch format, topic-independent interpreter and action limits apply. Each attempted operation adds a `(tick, original, proposed)` entry to `program.revisions`. Compare that log with the submitted prefix and the executor receipts to distinguish proposals from completed motions.
