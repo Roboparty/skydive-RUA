@@ -47,7 +47,9 @@ def signal(sdp, task, use_codex_login, *, direct=False):
     session = {
         "type": "skydive",
         "computer": {
-            "platform": "windows" if sys.platform == "win32" else "linux",
+            "platform": {"win32": "windows", "darwin": "macos"}.get(
+                sys.platform, "linux"
+            ),
             "command_extensions": ["hangup"],
             "reasoning_effort": "low",
             "timing": {

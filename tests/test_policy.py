@@ -11,6 +11,7 @@ import time
 import unittest
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -58,9 +59,7 @@ class Tests(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         b = backend or Replay()
-        p = Policy(
-            replace(PROFILE, **opts), backend=b, output=d.name, wakeup=wakeup
-        )
+        p = Policy(replace(PROFILE, **opts), backend=b, output=d.name, wakeup=wakeup)
         self.addCleanup(p.close)
         p.reset("Lift once")
         self.assertTrue(p.connected.wait(1))
@@ -197,6 +196,60 @@ class Tests(unittest.TestCase):
         p.stop()
         self.assertIsNone(p.poll())
 
+    def test_new_panel_required_for_receipt(self):
+        p, b = self.start()
+        a = self.action(p, b)
+        before = time.monotonic()
+        p.feedback(a.id, "failed", "miss")
+        p.submit(2, img(), captured=before)
+        with self.assertRaises(queue.Empty):
+            b.q.get(timeout=0.25)
+        with patch.object(b, "ask", wraps=b.ask) as sent:
+            p.submit(3, img())
+            b.q.get(timeout=2)
+            pair = json.loads(sent.call_args.args[1].split("Executor feedback: ")[1])
+            self.assertEqual(pair["observation"], 3)
+            self.assertEqual(pair["receipts"][0]["id"], a.id)
+            self.assertEqual(pair["receipts"][0]["result"], "failed")
+
+    def test_pause_outstanding_turn_discards_old_reply(self):
+        p, b = self.start()
+        p.submit(1, img())
+        old = b.q.get(timeout=2)
+        p.pause()
+        p.speaking = True
+        with self.assertRaises(ValueError):
+            p.resume()
+        p.speaking = False
+        p.resume()
+        until(lambda: p.connected.is_set() and p.epoch == 2)
+        time.sleep(0.04)
+        p.submit(2, img())
+        new = b.q.get(timeout=2)
+        b.fire(old, epoch=1)
+        time.sleep(0.06)
+        self.assertIsNone(p.poll())
+        b.fire(new)
+        self.assertEqual(until(p.poll).epoch, 2)
+
+    def test_lost_speech_never_resumes_the_original_task(self):
+        p, b = self.start()
+        a = self.action(p, b)
+        p.speech(True)
+        self.assertFalse(p.valid(a.id))
+        p.feedback(a.id, "cancelled")
+        p.speech(False)
+        p.resume()
+        b.dead.set()
+        until(lambda: p.epoch == 2 and p.connected.is_set())
+        self.assertTrue(p.paused and p.needs_instruction)
+        with self.assertRaises(ValueError):
+            p.resume()
+        p.steer("new operator goal")
+        p.resume()
+        until(lambda: p.epoch == 3 and p.connected.is_set())
+        self.assertFalse(p.needs_instruction)
+
     def test_timeout(self):
         p, b = self.start(action_timeout=0.1)
         a = self.action(p, b)
@@ -298,7 +351,8 @@ class Tests(unittest.TestCase):
             finally:
                 c.close()
 
-        self.assertEqual(call("action", "wrong"), 403)
+        for _ in range(12):
+            self.assertEqual(call("action", "wrong"), 403)
         for bad in (-1, 1001, True, 0.5):
             self.assertEqual(call("action", wait_ms=bad), 400)
         self.assertIsNone(call("action", wait_ms=5))

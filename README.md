@@ -59,6 +59,8 @@ rua doctor
 rua skydive --use-codex-login --seed 23 --order red,blue --record
 ```
 
+[Optional duplex voice](USAGE.md#optional-duplex-voice) supports recorded instructions and explicit headset access with a matching source worker. Audio defaults to silence.
+
 ## Connect a simulator
 
 Start with the [direct-action profile](examples/direct.json). A model sends one command per turn, for example `{"action":"move_z","mm":-10}`. The simulator owns inverse kinematics, motion limits and the task judge.

@@ -13,7 +13,37 @@ rua skydive --use-codex-login --seed 77 --order red,blue --retarget yellow,green
 
 Skydive is an external, undocumented service. This independent client requires authorized access and uses account quota. Review applicable terms first. With `--use-codex-login`, [Python](rua/signaling.py) reads the existing file-based login under CODEX_HOME or the default Codex home. It never changes or refreshes the file. Without that flag, the connector requires an explicitly supplied RUA_ACCESS_TOKEN and optionally RUA_ACCOUNT_ID. Do not put credentials in a prompt, a repository or an issue.
 
-Signaling uses a fixed HTTPS destination on chatgpt.com, with no redirects. The media worker receives the session description and panels via private pipes. The remote service receives rendered RGB views, text instructions, state and action feedback. The worker sends silence on its audio track. There is no desktop capture, keyboard control or microphone input. A loopback server keeps the simulator API local. Using an online backend still transmits observations to that backend. Avoid private imagery and model inputs that you cannot share.
+Signaling uses a fixed HTTPS destination on chatgpt.com without redirects. The service receives simulation images, instructions, state and action feedback. Audio defaults to silence. Only share authorized data. The service rejected Linux session creation in the December 21 test. Windows worked. macOS needs a source worker and remains untested.
+
+### Optional duplex voice
+
+Build the matching worker. The pinned v0.3.0 download lacks audio IPC.
+
+```powershell
+python -m pip install -e ".[live,voice]"
+Push-Location service
+go build -trimpath -o ../ruad.exe .
+Pop-Location
+$env:RUA_DAEMON = (Resolve-Path ./ruad.exe).Path
+$env:RUA_DIRECT_H264 = "early"
+python -m rua.cli doctor
+```
+
+For a device-free test, supply a mono 24 kHz PCM16 WAV up to 30 seconds saying “Press yellow then green, lift and finish”. The demo sends it during the first move. Only the physics judge uses the new colors in --retarget. The demo gives a generic reminder to follow the recording and resumes after the clip. Check stopped_actions, contacts, passed and finished_by_model.
+
+```powershell
+python -m rua.cli skydive --use-codex-login --seed 23 --order red,blue --voice-wav order.wav --retarget yellow,green --record
+```
+
+For a live single episode, configure RUA_TOKEN as described under [HTTP transport](#local-http-transport). **The --headset flag opens the default microphone and output device and streams audio while connected, even when motion pauses.** Stop the episode to end sharing. Use headphones to limit feedback. PortAudio and 24 kHz mono device support are required. The remote model can return actions without sending any audio.
+
+```powershell
+python -m rua.cli serve examples/stage.json --provider skydive --use-codex-login --goal "Press red and lift" --headset
+```
+
+Four loud 20 ms blocks pause the policy. Eighteen quiet blocks end speech detection. Noise may trigger this threshold. Check valid every tick, stop revoked motion, acknowledge cancellation and keep sending frames. Check status.speaking before resume. If status.needs_instruction is true, repeat the instruction on the new connection or send a text correction with steer before resume. Interrupting an outstanding request can require a fresh session. Speech history cannot be restored.
+
+For SDK use, create one Voice from rua.voice per episode. Pass voice.receive as audio_output to Skydive. Feed voice.push(policy, pcm) 960 bytes of mono PCM16 every 20 ms and call voice.read(backend) for playout. Alternatively enter voice.headset(policy) after connection. For raw Opus use Skydive(audio=True) and send_audio(frame), or supply audio_output(payload, metadata) for both directions. One single-frame 20 ms packet per call. This lower-level API omits speech detection. Success only confirms local queue admission.
 
 ## Local simulation
 

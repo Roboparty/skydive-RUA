@@ -6,6 +6,7 @@
 import argparse
 import json
 import math
+import threading
 import time
 import uuid
 
@@ -257,8 +258,24 @@ def main(args):
     judge = Judge(m, revised or required)
     from dataclasses import replace
 
+    voice = None
+    if args.voice_wav:
+        if args.provider != "skydive" or not revised:
+            raise ValueError(
+                "--voice-wav requires Skydive and --retarget for the judge"
+            )
+        from rua.voice import Voice, read_wav
+
+        blocks = read_wav(args.voice_wav)
+        voice = Voice()
+        correction = (
+            "Apply the latest spoken color order instead of the original order."
+        )
     backend = (
-        Skydive(use_codex_login=args.use_codex_login)
+        Skydive(
+            use_codex_login=args.use_codex_login,
+            audio_output=voice.receive if voice else None,
+        )
         if args.provider == "skydive"
         else ColorBackend()
         if args.provider == "local"
@@ -280,6 +297,28 @@ def main(args):
     stage = Stage(pi, d)
     pi.reset(task, args.name)
     folder = pi.log.folder
+
+    voice_thread = None
+    sent_blocks = 0
+
+    def play_instruction():
+        # The expected colors are held by Judge. No transcript enters the model prompt.
+        nonlocal sent_blocks
+        start = time.monotonic()
+        try:
+            for i, block in enumerate(blocks):
+                if pi.stop_event.wait(max(0, start + i * 0.02 - time.monotonic())):
+                    return
+                if not voice.push(pi, block):
+                    raise RuntimeError("audio unavailable")
+                sent_blocks += 1
+            if not voice.finished.is_set() or not pi.paused or pi.refresh_on_resume:
+                raise RuntimeError("missing or interrupted voice turn")
+            pi.hint(correction + " Start from the current position.")
+            pi.resume()
+        except Exception as exc:  # noqa: BLE001
+            pi.log("voice_failure", kind=type(exc).__name__)
+            pi.stop()
 
     def capture(n):
         ts = time.monotonic()
@@ -317,6 +356,9 @@ def main(args):
             )
             raise RuntimeError(error)
         while not pi.stop_event.is_set() and (time.monotonic() - t0) < args.limit:
+            if voice and pi.needs_instruction:
+                pi.stop()
+                break
             if (folder / "STOP").exists():
                 pi.stop()
                 break
@@ -326,9 +368,15 @@ def main(args):
                 correction
                 and not changed
                 and stage.action
-                and d.time - stage.begin > 0.18
+                and (voice or d.time - stage.begin > 0.18)
             ):
-                pi.steer(correction)
+                if voice:
+                    voice_thread = threading.Thread(
+                        target=play_instruction, daemon=True
+                    )
+                    voice_thread.start()
+                else:
+                    pi.steer(correction)
                 changed = True
             stage.tick()
             for _ in range(10):
@@ -347,6 +395,8 @@ def main(args):
         done = judge.verdict(d)
     finally:
         pi.close()
+        if voice_thread:
+            voice_thread.join(1)
         r.close()
     np.savetxt(
         folder / "ticks.csv", rows, delimiter=",", header="tick,wall,sim,x,y,z,contact"
@@ -356,6 +406,11 @@ def main(args):
         "provider": args.provider,
         "correction": correction,
         "changed": changed,
+        **(
+            {"voice_blocks_queued": sent_blocks, "judge_order": revised}
+            if voice
+            else {}
+        ),
         "stopped_actions": stage.stop_count,
         "seed": args.seed,
         "elapsed": elapsed,
@@ -399,6 +454,10 @@ def cli(argv=None):
         "--record",
         action="store_true",
         help="also save camera pairs and decision panels",
+    )
+    ap.add_argument(
+        "--voice-wav",
+        help="Stream a short PCM WAV during the first move. --retarget is judge-only.",
     )
     ap.add_argument("--retarget", help="replace instruction mid-motion")
     ap.add_argument("--patch-threshold", type=float)

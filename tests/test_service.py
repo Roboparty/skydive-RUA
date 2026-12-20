@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from rua import Backend, Click, Control, Policy, Profile, Skydive
+from rua.media import MAX_AUDIO_PACKET, opus_packet
 from rua.providers import jpeg
 from rua.serve import serve
 from rua.signaling import signal
@@ -25,6 +26,53 @@ class FakeCamera(Backend):
 
 
 class SessionTests(unittest.TestCase):
+    def test_opus_audio_packet_validation(self):
+        self.assertEqual(opus_packet(b"\xf8\xff\xfe"), b"A\xf8\xff\xfe")
+        self.assertEqual(opus_packet(bytearray(b"\xf8\xff\xfe")), b"A\xf8\xff\xfe")
+        with self.assertRaises(TypeError):
+            opus_packet("abc")
+        with self.assertRaises(ValueError):
+            opus_packet(b"")
+        with self.assertRaises(ValueError):
+            opus_packet(b"x" * (MAX_AUDIO_PACKET + 1))
+
+    def test_skydive_audio_input_and_output_hooks(self):
+        output = Mock()
+        with (
+            patch("rua.skydive.inspect_runtime"),
+            patch("rua.skydive.subprocess.run") as probe,
+        ):
+            probe.return_value = Mock(stdout=b"", returncode=0)
+            with self.assertRaisesRegex(RuntimeError, "source build"):
+                Skydive(audio=True)
+            probe.return_value = Mock(stdout=b"opus-20ms", returncode=0)
+            backend = Skydive(audio_output=output)
+        backend.log = Mock()
+        backend.peer = Mock()
+        backend.start = time.monotonic()
+        backend.blocked = False
+        backend.opened = threading.Event()
+        self.assertFalse(backend.send_audio(b"opus"))
+        backend.opened.set()
+        backend.peer.audio.return_value = True
+        self.assertTrue(backend.send_audio(b"opus"))
+        backend.peer.audio.assert_called_once_with(b"opus")
+
+        payload = b"remote-opus"
+        backend.receive_audio(
+            {
+                "kind": "audio",
+                "codec": "audio/opus",
+                "timestamp": 42,
+                "payload": base64.b64encode(payload).decode(),
+            },
+            time.monotonic(),
+        )
+        output.assert_called_once()
+        self.assertEqual(output.call_args.args[0], payload)
+        backend.receive_audio({"kind": "audio", "payload": "%%%"}, time.monotonic())
+        self.assertEqual(output.call_count, 1)
+
     def test_two_episodes(self):
         with (
             tempfile.TemporaryDirectory() as d,

@@ -146,10 +146,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	direct := bytes.Equal(init, []byte(`{"kind":"start","video":"h264"}`))
-	if !direct && !bytes.Equal(init, []byte(`{"kind":"start"}`)) {
-		return errors.New("expected start")
+	var cfg struct{ Kind, Audio, Video string }
+	if json.Unmarshal(init, &cfg) != nil || cfg.Kind != "start" || (cfg.Audio != "" && cfg.Audio != "opus") || (cfg.Video != "" && cfg.Video != "h264") {
+		return errors.New("invalid start")
 	}
+	duplex, direct := cfg.Audio == "opus", cfg.Video == "h264"
 	m := &webrtc.MediaEngine{}
 	h264 := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}}}
 	opus := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"}
@@ -164,7 +165,27 @@ func run() error {
 		return err
 	}
 	defer pc.Close()
-	// A single screen track and a silent Opus track. No desktop or audio device.
+	audioIn := make(chan []byte, 5)
+	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if !duplex || track.Kind() != webrtc.RTPCodecTypeAudio {
+			return
+		}
+		go func() {
+			for {
+				pkt, _, e := track.ReadRTP()
+				if e != nil {
+					return
+				}
+				emit(map[string]any{
+					"kind":      "audio",
+					"codec":     track.Codec().MimeType,
+					"timestamp": pkt.Timestamp, "sequence": pkt.SequenceNumber,
+					"payload": pkt.Payload,
+				})
+			}
+		}()
+	})
+	// A single screen track and an Opus track, silent by default. No desktop or audio device.
 	video, err := webrtc.NewTrackLocalStaticSample(h264, "video", "rua")
 	if err != nil {
 		return err
@@ -262,7 +283,13 @@ func run() error {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if e := audio.WriteSample(media.Sample{Data: []byte{0xf8, 0xff, 0xfe}, Duration: 20 * time.Millisecond}); e != nil {
+				// Exactly one RTP interval per tick, even after gaps or bursts.
+				data := []byte{0xf8, 0xff, 0xfe}
+				select {
+				case data = <-audioIn:
+				default:
+				}
+				if e := audio.WriteSample(media.Sample{Data: data, Duration: 20 * time.Millisecond}); e != nil {
 					fail(e)
 					return
 				}
@@ -289,6 +316,18 @@ func run() error {
 				}
 				continue
 			}
+			if duplex && len(b) > 1 && len(b) <= 1276 && b[0] == 'A' {
+				select {
+				case audioIn <- b[1:]:
+				default:
+					select {
+					case <-audioIn:
+					default:
+					}
+					audioIn <- b[1:]
+				}
+				continue
+			}
 			if !direct && len(b) > 10 && b[0] == 'V' && b[9] == 255 && b[10] == 216 {
 				latest.Store(&picture{binary.BigEndian.Uint64(b[1:9]), b[9:]})
 				continue
@@ -311,6 +350,10 @@ func run() error {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "audio-formats" {
+		fmt.Println("opus-20ms")
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "video-formats" {
 		fmt.Println("jpeg h264")
 		return

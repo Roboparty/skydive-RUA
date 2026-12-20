@@ -170,6 +170,7 @@ class Policy:
         self.revoked = False
         self.last_success = 0
         self.previous = "No motion yet"
+        self.receipts = collections.deque(maxlen=16)
         self.barrier = -1.0
         self.round_gen = 0
         self.accepted = {}
@@ -178,6 +179,9 @@ class Policy:
         self.paused = False
         self.stop_event = threading.Event()
         self.connected = threading.Event()
+        self.speaking = False
+        self.spoken_epoch = None
+        self.refresh_on_resume = False
         self.steering = 0
         self.correction = ""
         self.phase = "CONNECTING"
@@ -246,6 +250,8 @@ class Policy:
             self.connected.clear()
             self._invalidate("steer")
             self.correction = correction
+            self.spoken_epoch = None
+            self.refresh_on_resume = False
             self.steering += 1
             self.active = False
             self.last_receipt = self.last_seq
@@ -267,6 +273,10 @@ class Policy:
 
     def pause(self):
         with self.lock:
+            # Streaming replies may not identify the turn. Never assign a late
+            # reply from an interrupted invitation to a new ticket.
+            if self.backend.streaming and (self.phase == "READY" or self.forecast):
+                self.refresh_on_resume = True
             self.paused = True
             self._invalidate("pause")
             self.last_receipt = self.last_seq
@@ -274,8 +284,42 @@ class Policy:
             self.round_gen += 1
             self.log("pause")
 
+    def speech(self, active):
+        """Pause on local voice activity. Only a host can release this pause."""
+        with self.lock:
+            self.speaking = active
+            if active:
+                self.pause()
+                self.spoken_epoch = self.epoch if self.connected.is_set() else -1
+                if self.refresh_on_resume:
+                    # Retire an untagged outstanding turn before accepting more audio.
+                    self.connected.clear()
+                    self.active = False
+                    self.steering += 1
+                    self.refresh_on_resume = False
+
+    @property
+    def needs_instruction(self):
+        return self.spoken_epoch is not None and self.spoken_epoch != self.epoch
+
     def resume(self):
         with self.lock:
+            if self.speaking:
+                raise ValueError("wait until speech ends")
+            if self.needs_instruction or (
+                self.spoken_epoch is not None
+                and (
+                    self.refresh_on_resume
+                    or not self.connected.is_set()
+                    or self.backend.dead.is_set()
+                )
+            ):
+                raise ValueError("repeat the lost voice instruction or use steer")
+            if self.refresh_on_resume:
+                self.connected.clear()
+                self.active = False
+                self.steering += 1
+                self.refresh_on_resume = False
             self.paused = False
             self.last_receipt = self.last_seq
             self.barrier = time.monotonic()
@@ -322,7 +366,11 @@ class Policy:
                 return None
             a = self.pending
             self.pending = None
-            if time.monotonic() >= a.expires or self.backend.dead.is_set():
+            if (
+                time.monotonic() >= a.expires
+                or self.backend.dead.is_set()
+                or self.backend.interrupt.is_set()
+            ):
                 self.log("discard", reason="expired dispatch", id=a.id)
                 return None
             if (
@@ -404,6 +452,20 @@ class Policy:
             if self.revoked:
                 memory += " (revoked, verify visually)"
             self.history.append(memory)
+            if self.backend.streaming and a.name != "done":
+                self.receipts.append(
+                    (
+                        time.monotonic(),
+                        self.last_seq,
+                        {
+                            "id": a.id,
+                            "action": a.name,
+                            "result": result,
+                            "detail": detail,
+                            "revoked": self.revoked,
+                        },
+                    )
+                )
             keep = bool(
                 self.forecast
                 and endpoint_ok is True
@@ -480,6 +542,8 @@ class Policy:
                 + self.profile.help
                 + "\nUse images as observations only. READY NEXT predicts one action after the current endpoint. Correct errors using feedback.\nLatest correction: "
                 + (self.correction or "none")
+                + "\nRecent executor receipts (history only, never replay): "
+                + str(list(self.history)[-5:])
             )
         return (
             "GOAL: "
@@ -561,6 +625,9 @@ class Policy:
                         hint = ""
                     revision = self.steering
                     self.epoch += 1
+                    if self.needs_instruction:
+                        self.paused = True
+                        self.log("voice_context_lost", epoch=self.epoch)
                     prompt = self._prompt()
                     self.log(
                         "connecting",
@@ -765,10 +832,14 @@ class Policy:
                     for z in buttons:
                         l, t, r, b = z.rect
                         if z.cam is not None:
-                            zone_desc.append(f"{z.cam}_view=x[{l}..{r - 1}],y[{t}..{b - 1}]")
+                            zone_desc.append(
+                                f"{z.cam}_view=x[{l}..{r - 1}],y[{t}..{b - 1}]"
+                            )
                         else:
                             zone_desc.append(f"{z.key}=({(l + r) // 2},{(t + b) // 2})")
-                    text += " Valid 1280x720 click targets: " + ", ".join(zone_desc) + "."
+                    text += (
+                        " Valid 1280x720 click targets: " + ", ".join(zone_desc) + "."
+                    )
                 if link.streaming and (failures or self.correction):
                     text += " Active instruction: " + (self.correction or self.goal)
                     text += " Recent feedback: " + str(list(self.history)[-5:])
@@ -776,6 +847,39 @@ class Policy:
                     text += " Previous receipts: " + str(list(self.history))
                 if not link.streaming and hint:
                     text += " Operator guidance: " + hint
+                # Only pair receipts with a panel captured after execution and
+                # submitted to RTP. A speculative request can precede a receipt.
+                with self.lock:
+                    if (
+                        seen != self.round_gen
+                        or revision != self.steering
+                        or self.stop_event.is_set()
+                        or self.paused
+                    ):
+                        continue
+                    paired = []
+                    while self.receipts:
+                        at, tick, receipt = self.receipts[0]
+                        if anchor.captured <= at or anchor.seq <= tick:
+                            break
+                        self.receipts.popleft()
+                        paired.append(receipt)
+                    if paired:
+                        text += "\nExecutor feedback: " + json.dumps(
+                            {
+                                "panel": packet,
+                                "observation": anchor.seq,
+                                "receipts": paired,
+                            },
+                            separators=(",", ":"),
+                        )
+                        self.log(
+                            "feedback_panel",
+                            ticket=self.ticket,
+                            packet=packet,
+                            tick=anchor.seq,
+                            ids=[r["id"] for r in paired],
+                        )
                 when = time.monotonic()
                 waiting = {
                     "revision": revision,
@@ -871,9 +975,7 @@ class Policy:
                     hit = resolve(waiting["zones"], ev.x, ev.y)
                 if not hit:
                     raw_ev = (
-                        str(ev.payload)[:120]
-                        if self.profile.direct
-                        else [ev.x, ev.y]
+                        str(ev.payload)[:120] if self.profile.direct else [ev.x, ev.y]
                     )
                     self.log(
                         "discard",

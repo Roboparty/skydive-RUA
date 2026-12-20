@@ -79,6 +79,8 @@ def serve(policy, key, port=0, *, persistent=False):
             with policy.lock:
                 return {
                     "phase": policy.phase,
+                    "speaking": policy.speaking,
+                    "needs_instruction": policy.needs_instruction,
                     "executing": policy.executing.id if policy.executing else None,
                     "predicting": bool(policy.forecast),
                     "buffered": bool(policy.pending and policy.executing),
@@ -126,7 +128,18 @@ def serve(policy, key, port=0, *, persistent=False):
                 or not auth.isascii()
                 or not hmac.compare_digest(auth, "Bearer " + key)
             ):
-                return self.reply(403, {"error": "forbidden"})
+                self.reply(403, {"error": "forbidden"})
+                # A Windows close with unread POST data can reset the socket
+                # before the caller reads the refusal. Drain only small bodies,
+                # after the response, without parsing or executing the request.
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if 0 < size <= 8192:
+                        self.connection.settimeout(0.1)
+                        self.rfile.read(size)
+                except (ValueError, OSError):
+                    pass
+                return
             if not self.path.startswith("/v1/"):
                 return self.reply(404, {})
             try:
@@ -173,6 +186,11 @@ def main(argv=None):
         help="Use your existing Codex login for Skydive only",
     )
     ap.add_argument("profile", type=Path)
+    ap.add_argument(
+        "--headset",
+        action="store_true",
+        help="Stream the default microphone to Skydive and play incoming audio for one episode",
+    )
     ap.add_argument("--lookahead", action="store_true")
     ap.add_argument("--settle-seconds", type=float, default=0.16)
     ap.add_argument("--goal", required=True)
@@ -185,10 +203,20 @@ def main(argv=None):
         help="accept reset after each finished episode",
     )
     args = ap.parse_args(argv)
+    voice = None
+    if args.headset:
+        if args.provider != "skydive" or args.persistent:
+            ap.error("--headset requires a single Skydive episode")
+        from .voice import Voice
+
+        voice = Voice()
     with (
         Policy(
             parsed_profile(json.loads(args.profile.read_text(encoding="utf-8-sig"))),
-            Skydive(use_codex_login=args.use_codex_login)
+            Skydive(
+                use_codex_login=args.use_codex_login,
+                audio_output=voice.receive if voice else None,
+            )
             if args.provider == "skydive"
             else VisionChat(timeout=args.vision_timeout),
             lookahead=args.lookahead,
@@ -212,7 +240,13 @@ def main(argv=None):
         t = threading.Thread(target=server.serve_forever, daemon=True)
         t.start()
         try:
-            if args.persistent:
+            if voice:
+                while not pi.connected.wait(0.1):
+                    if pi.stop_event.is_set():
+                        return
+                with voice.headset(pi):
+                    pi.stop_event.wait()
+            elif args.persistent:
                 while t.is_alive():
                     t.join(1)
             else:

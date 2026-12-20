@@ -13,6 +13,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.26","Pillow>=10.1"]
 [project.optional-dependencies]
 wrist = ["opencv-python-headless>=4.8"]
+voice = ["av==19.1.0", "sounddevice>=0.5"]
 direct-video = ["av==19.1.0"]
 demo = ["mujoco==3.3.7"]
 live = ["mujoco==3.3.7", "imageio-ffmpeg>=0.6"]

@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Robot-only RUA session controller. No desktop capture or OS input."""
 
+import base64
 import math
 import queue
+import subprocess
 import threading
 import time
 import uuid
@@ -39,10 +41,27 @@ def coordinate(value, previous, limit):
 class Skydive(Backend):
     streaming = True
 
-    def __init__(self, *, use_codex_login=False):
+    def __init__(self, *, use_codex_login=False, audio=False, audio_output=None):
         super().__init__()
         self.worker = inspect_runtime()
         self.use_codex_login = use_codex_login
+        if audio_output is not None and not callable(audio_output):
+            raise TypeError("audio_output must be callable")
+        self.audio_enabled = audio or audio_output is not None
+        if self.audio_enabled:
+            probe = subprocess.run(
+                [str(self.worker), "audio-formats"],
+                stdin=subprocess.DEVNULL,
+                check=False,
+                capture_output=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if probe.returncode or b"opus-20ms" not in probe.stdout.split():
+                raise RuntimeError(
+                    "Duplex audio requires a new ruad source build. Set RUA_DAEMON."
+                )
+        self.audio_output = audio_output
         self.peer = None
 
     def connect(self, task, epoch, log):
@@ -57,7 +76,20 @@ class Skydive(Backend):
         self.ticket = None
         self.phase = "CONNECTING"
         self.blocked = False
-        self.peer = Peer(self.worker, self.dead, self.receive, self.delivered)
+        self.session_error = None
+        dead = self.dead
+
+        def audio_sink(packet, at):
+            if not dead.is_set() and dead is self.dead:
+                self.receive_audio(packet, at)
+
+        self.peer = Peer(
+            self.worker,
+            self.dead,
+            self.receive,
+            self.delivered,
+            audio_sink if self.audio_enabled else None,
+        )
         deadline = self.start + 32
         while (
             not self.dead.is_set()
@@ -78,6 +110,8 @@ class Skydive(Backend):
                 if self.opened.wait(0.1):
                     return
             break
+        if self.session_error:
+            raise RuntimeError(self.session_error)
         raise ConnectionError("RTC session did not open")
 
     def delivered(self, frame):
@@ -98,6 +132,51 @@ class Skydive(Backend):
                 "event": dict(type=kind, event_id="evt_" + uuid.uuid4().hex, **kw),
             }
         )
+
+    def send_audio(self, opus_frame, *, session=None):
+        """Send one encoded Opus frame upstream when a session is active.
+
+        This is an explicit media API. RUA never opens a microphone or guesses
+        an audio codec. The caller owns capture and encoding, then supplies a
+        packet at roughly 20 ms intervals.
+        """
+        peer = self.peer
+        if (
+            not self.audio_enabled
+            or not peer
+            or self.dead.is_set()
+            or (session is not None and session is not self.dead)
+            or self.interrupt.is_set()
+            or not self.opened.is_set()
+            or self.blocked
+        ):
+            return False
+        return peer.audio(opus_frame)
+
+    def receive_audio(self, packet, at):
+        encoded = packet.get("payload")
+        if (
+            not isinstance(encoded, str)
+            or len(encoded) > 8192
+            or packet.get("codec") != "audio/opus"
+            or not encoded
+            or self.interrupt.is_set()
+            or self.dead.is_set()
+        ):
+            return
+        try:
+            payload = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            return
+        packet = {
+            k: packet[k] for k in ("codec", "timestamp", "sequence") if k in packet
+        }
+        packet.update(epoch=self.epoch, received=at, session=self.start)
+        if self.audio_output:
+            try:
+                self.audio_output(payload, packet)
+            except Exception as exc:  # noqa: BLE001
+                self.log("audio_sink_error", kind=type(exc).__name__)
 
     def ask(self, ticket, text, im):
         if ticket >= 0:
@@ -156,10 +235,17 @@ class Skydive(Backend):
         if kind == "session.closed":
             self.log("session_closed", reason=str(event.get("reason", "unknown"))[:50])
         if kind == "error":
-            self.log(
-                "rtc_error",
-                code=str(event.get("error", {}).get("code", "unknown"))[:48],
-            )
+            error = event.get("error", {})
+            code = str(error.get("code", "unknown"))[:48]
+            param = str(error.get("param") or "")[:80]
+            self.log("rtc_error", code=code, param=param)
+            if not self.opened.is_set() and code == "invalid_value":
+                self.session_error = "Skydive rejected session parameter: " + (
+                    param or "unknown"
+                )
+                if param == "session.computer.platform":
+                    self.session_error += ". Use a supported Windows or macOS host."
+                self.dead.set()
         if kind == "peer.rtt":
             self.log("peer_rtt", ms=event["ms"])
         if kind == "peer.state":
