@@ -40,6 +40,7 @@ def coordinate(value, previous, limit):
 
 class Skydive(Backend):
     streaming = True
+    session_text_limit = 2048  # conservative budget for optional reconnect history
 
     def __init__(self, *, use_codex_login=False, audio=False, audio_output=None):
         super().__init__()
@@ -239,7 +240,13 @@ class Skydive(Backend):
             code = str(error.get("code", "unknown"))[:48]
             param = str(error.get("param") or "")[:80]
             self.log("rtc_error", code=code, param=param)
-            if not self.opened.is_set() and code == "invalid_value":
+            if not self.opened.is_set() and (
+                code == "invalid_value"
+                or (
+                    code == "invalid_session"
+                    and param == "session.input[0].content[0].text"
+                )
+            ):
                 self.session_error = "Skydive rejected session parameter: " + (
                     param or "unknown"
                 )

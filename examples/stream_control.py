@@ -48,7 +48,11 @@ class EndpointWindow:
         ):
             return
         _, pos, rot = measure(packet["target"], side)
-        if not _valid_pose(pos, rot) or not np.isfinite(table) or pos[2] < table + 0.075:
+        if (
+            not _valid_pose(pos, rot)
+            or not np.isfinite(table)
+            or pos[2] < table + 0.075
+        ):
             return
         xyz = np.rint(1000 * (pos - [0, 0, table])).astype(int)
         label = (
@@ -69,3 +73,49 @@ class EndpointWindow:
             return False
         angle = np.arccos(np.clip((np.trace(rot.T @ r) - 1) / 2, -1.0, 1.0))
         return bool(np.linalg.norm(p - pos) <= 0.006 and angle <= np.deg2rad(4))
+
+
+class ContinuousControl:
+    """Drive a Policy from observations and receipts without manual turn scheduling.
+
+    One caller owns update() and poll(). The simulator keeps validating motion
+    between observations. Timestamps in packets must use the simulator clock.
+    """
+
+    def __init__(self, policy, measure, table):
+        if not policy.lookahead:
+            raise ValueError("enable lookahead")
+        self.policy = policy
+        self.measure = measure
+        self.table = table
+        self.window = EndpointWindow()
+        self.episode = policy.run_id
+
+    def update(self, packet, images, status, *, captured=None):
+        pi = self.policy
+        with pi.lock:
+            if pi.run_id != self.episode:
+                raise ValueError("create a controller for each reset")
+            tick, stamp = packet["n"], packet["stamp"]
+            if not np.isfinite(stamp) or (
+                self.window.interval is not None and stamp <= self.window.interval[1]
+            ):
+                return False
+            if not pi.submit(tick, images, status, captured=captured):
+                return False
+            self.window.observe(tick, stamp)
+            action = pi.executing
+            if action is None:
+                return True
+            ack = packet.get("ack") or {}
+            if ack.get("id") == action.id:
+                ok = self.window.verify(action.id, ack["result"], packet, self.measure)
+                pi.feedback(
+                    action.id,
+                    ack["result"],
+                    ack.get("detail", "") + " | " + status,
+                    endpoint_ok=ok,
+                )
+            elif pi.valid(action.id):
+                self.window.offer(pi, action.id, packet, self.measure, self.table)
+            return True

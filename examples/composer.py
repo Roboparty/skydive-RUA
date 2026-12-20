@@ -2,7 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Optional Skydive backend for bounded simulation programs."""
 
-from rua import Control, Profile, Skydive
+import json
+from dataclasses import replace
+from threading import Lock
+
+from rua import Control, Profile, Skydive, VisionCallback
 from rua.providers import Command
 
 from .primitives import parse
@@ -27,37 +31,125 @@ def profile(extra=""):
     )
 
 
-class Composer(Skydive):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+class _Programs:
+    segment_size = 16
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
         self.programs = {}
+        self.program_lock = Lock()
 
     def connect(self, task, epoch, log):
-        self.programs.clear()
+        with self.program_lock:
+            self.programs.clear()
         super().connect(task, epoch, log)
 
     def post(self, ev):
-        if isinstance(ev, Command):
+        if not isinstance(ev, Command):
+            return super().post(ev)
+        try:
+            ops = parse(ev.payload)
+        except (ValueError, TypeError, RecursionError):
+            # Only the two no-argument commands can bypass the program parser.
+            # Preserve the original payload for strict duplicate-key validation.
             try:
-                ops = parse(ev.payload)
-            except (ValueError, TypeError, RecursionError):
-                # Policy still validates cancel and done. No executable payload
-                # is stored on a parse error.
-                pass
-            else:
+                obj = json.loads(ev.payload) if isinstance(ev.payload, str) else None
+            except (ValueError, RecursionError):
+                obj = None
+            if obj not in ({"action": "cancel"}, {"action": "done"}):
+                ev = replace(ev, payload={})
+        else:
+            if len(ops) > self.segment_size:
+                self.log("oversized_segment", ticket=ev.ticket, count=len(ops))
+                return super().post(replace(ev, payload={}))
+            with self.program_lock:
                 key = (ev.epoch, ev.ticket)
-                if key in self.programs:
+                if ev.epoch != self.epoch or ev.ticket is None or key in self.programs:
                     return
                 self.programs[key] = ops
-                self.log("program_received", epoch=ev.epoch, ticket=ev.ticket, ops=ops)
-                ev = Command(ev.epoch, ev.at, {"action": "run"}, ev.ticket)
+                # Bound orphaned entries from discarded predictions.
+                while len(self.programs) > 32:
+                    self.programs.pop(next(iter(self.programs)))
+            self.log("program_received", epoch=ev.epoch, ticket=ev.ticket, ops=ops)
+            ev = replace(ev, payload={"action": "run"})
         super().post(ev)
 
     def claim(self, action):
         if action.name != "run" or action.epoch != self.epoch:
             raise ValueError("not a current program")
         ticket = int(action.id.rsplit("-", 1)[1])
-        ops = self.programs.pop((action.epoch, ticket), None)
+        with self.program_lock:
+            ops = self.programs.pop((action.epoch, ticket), None)
         if not ops:
             raise ValueError("missing or already claimed program")
         return ops
+
+
+class Composer(_Programs, Skydive):
+    """Original whole-program interface."""
+
+
+SEGMENT_SIZE = 4
+
+
+def segment_profile(base):
+    """Ask the model to generate a short prefix and replan on the next frame."""
+    if not base.direct or not any(c.name == "run" for c in base.controls):
+        raise ValueError("a direct run profile is required")
+    help_text = base.help.replace("1-16", f"1-{SEGMENT_SIZE}").replace(
+        "Batch to save time.", ""
+    )
+    return replace(
+        base,
+        help=help_text
+        + """
+Stream only the next 1-4 ops per READY. End transit at safe height for overlap.
+Predict from that endpoint without repeating it. Recheck contact and failures on fresh images.
+""",
+    )
+
+
+class SegmentComposer(Composer):
+    """Generate each segment independently. No slicing of a completed program."""
+
+    segment_size = SEGMENT_SIZE
+
+    def ask(self, ticket, text, im):
+        if ticket >= 0:
+            text += " Output only the next 1-4 ops or cancel/done. No full plan."
+        super().ask(ticket, text, im)
+
+
+class DeltaComposer(_Programs, VisionCallback):
+    """One newline-terminated segment per request from a streaming SDK.
+
+    A fresh request can begin during the last transit. Never splice incomplete
+    output across requests. The caller supplies a bounded network timeout.
+    """
+
+    segment_size = SEGMENT_SIZE
+
+    def __init__(self, generate):
+        self.generate = generate
+        super().__init__(self._first_record)
+
+    def _first_record(self, task, turn, panel):
+        stream = iter(
+            self.generate(task, turn + " End the JSON with a newline.", panel)
+        )
+        record = ""
+        try:
+            for delta in stream:
+                if not isinstance(delta, str) or len(delta) > 513:
+                    raise ValueError("invalid delta")
+                part, newline, tail = delta.partition("\n")
+                record += part
+                if len(record) > 512 or tail.strip():
+                    raise ValueError("expected one bounded record")
+                if newline:
+                    break
+            return record
+        finally:
+            close = getattr(stream, "close", None)
+            if close:
+                close()

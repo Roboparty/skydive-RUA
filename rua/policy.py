@@ -122,9 +122,20 @@ class Policy:
         lookahead=False,
         settle_seconds=0.16,
         wakeup: threading.Event | None = None,
+        monitor_seconds=None,
     ):
         if not 0 <= settle_seconds <= 2:
             raise ValueError("invalid settle interval")
+        if monitor_seconds is not None and (
+            not backend.streaming
+            or not profile.direct
+            or type(monitor_seconds) not in (int, float)
+            or not 0.25 <= monitor_seconds <= 30
+        ):
+            raise ValueError(
+                "motion monitoring requires a direct stream and 0.25..30 seconds"
+            )
+        self.monitor_seconds = monitor_seconds
         self.settle_seconds = settle_seconds
         # Shared with the executor input loop. Signals are hints, poll() owns dispatch.
         self.wakeup = wakeup
@@ -384,6 +395,8 @@ class Policy:
             self.execution_anchor = self.anchor
             self.revoked = False
             self.began = time.monotonic()
+            self.inspected = self.last_seq
+            self.last_check = self.began
             self.phase = "MOVING"
             self.log("dispatch", id=a.id, tick=self.last_seq)
             return a
@@ -533,7 +546,7 @@ class Policy:
                     + str(list(self.profile.z_steps_mm))
                     + "."
                 )
-            return (
+            text = (
                 "GOAL: "
                 + self.goal
                 + "\n"
@@ -542,9 +555,21 @@ class Policy:
                 + self.profile.help
                 + "\nUse images as observations only. READY NEXT predicts one action after the current endpoint. Correct errors using feedback.\nLatest correction: "
                 + (self.correction or "none")
-                + "\nRecent executor receipts (history only, never replay): "
-                + str(list(self.history)[-5:])
             )
+            # Drop only older optional receipts. Keep the complete operator
+            # instruction, profile and correction on every reconnect.
+            history = list(self.history)[-5:]
+            budget = getattr(self.backend, "session_text_limit", None)
+            while history:
+                candidate = (
+                    text
+                    + "\nRecent executor receipts (history only, never replay): "
+                    + str(history)
+                )
+                if budget is None or len(candidate.encode("utf-8")) <= budget:
+                    return candidate
+                history.pop(0)
+            return text
         return (
             "GOAL: "
             + self.goal
@@ -698,7 +723,11 @@ class Policy:
                 # An idle cancellation can start another READY round without a
                 # motion receipt. Track real progress independently of tickets.
                 interval = self.profile.idle_seconds
-                if self.last_success != progress or phase in ("STALE", "PAUSED"):
+                if (
+                    self.last_success != progress
+                    or self.executing
+                    or phase in ("STALE", "PAUSED")
+                ):
                     progress = self.last_success
                     idle_start = None
                 if (
@@ -793,6 +822,43 @@ class Policy:
             if phase in ("PAUSED", "STALE", "SETTLING") or obs is None:
                 self.stop_event.wait(0.02)
                 continue
+            if self.monitor_seconds is not None and phase == "MOVING":
+                panel = panels.get(link.last_encoded)
+                check = None
+                with self.lock:
+                    # Monitoring never grants a ticket or extends a lease.
+                    if (
+                        panel
+                        and self.executing
+                        and not self.revoked
+                        and not self.paused
+                        and not self.stop_event.is_set()
+                        and revision == self.steering
+                        and seen == self.round_gen
+                        and panel[3] >= phase_frame
+                        and panel[0].seq > self.inspected
+                        and panel[0].captured > self.began
+                        and now - panel[0].captured < self.profile.max_age
+                        and now - self.last_check >= self.monitor_seconds
+                    ):
+                        self.last_check = now
+                        self.inspected = panel[0].seq
+                        self.log(
+                            "motion_check",
+                            id=self.executing.id,
+                            tick=self.inspected,
+                            packet=panel[3],
+                        )
+                        check = panel[0].status, panel[1]
+                if check is not None:
+                    link.ask(
+                        -1,
+                        "MOVING. Recheck the current trajectory and image. "
+                        'If motion is wrong send {"action":"cancel"} now. '
+                        "Otherwise wait silently. Do not send a new action. "
+                        + check[0],
+                        check[1],
+                    )
             while not self.hints.empty():
                 hint_epoch, hint = self.hints.get()
                 if hint_epoch != revision:

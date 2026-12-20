@@ -63,7 +63,16 @@ def serve(policy, key, port=0, *, persistent=False):
             )
         if op == "action":
             a = policy.poll()
-            return a.wire(time.monotonic()) if a else None
+            if a is None:
+                return None
+            reply = a.wire(time.monotonic())
+            if a.name == "run" and hasattr(policy.backend, "claim"):
+                try:
+                    reply["ops"] = policy.backend.claim(a)
+                except ValueError:
+                    policy.feedback(a.id, "rejected", "missing program")
+                    return None
+            return reply
         if op == "valid":
             return policy.valid(req["id"])
         if op == "predict":
@@ -192,6 +201,16 @@ def main(argv=None):
         help="Stream the default microphone to Skydive and play incoming audio for one episode",
     )
     ap.add_argument("--lookahead", action="store_true")
+    ap.add_argument(
+        "--monitor-seconds",
+        type=float,
+        help="Recheck moving direct actions against fresh video",
+    )
+    ap.add_argument(
+        "--segments",
+        action="store_true",
+        help="Use the X5 short program profile and return ops",
+    )
     ap.add_argument("--settle-seconds", type=float, default=0.16)
     ap.add_argument("--goal", required=True)
     ap.add_argument("--port", type=int, default=0)
@@ -203,6 +222,20 @@ def main(argv=None):
         help="accept reset after each finished episode",
     )
     args = ap.parse_args(argv)
+    if args.segments and str(args.profile) == "x5":
+        from examples.composer import profile
+
+        cfg = profile()
+    else:
+        cfg = parsed_profile(json.loads(args.profile.read_text(encoding="utf-8-sig")))
+    backend_type = Skydive
+    if args.segments:
+        from examples.composer import SegmentComposer, segment_profile
+
+        if args.provider != "skydive":
+            ap.error("--segments requires Skydive")
+        backend_type = SegmentComposer
+        cfg = segment_profile(cfg)
     voice = None
     if args.headset:
         if args.provider != "skydive" or args.persistent:
@@ -212,14 +245,15 @@ def main(argv=None):
         voice = Voice()
     with (
         Policy(
-            parsed_profile(json.loads(args.profile.read_text(encoding="utf-8-sig"))),
-            Skydive(
+            cfg,
+            backend_type(
                 use_codex_login=args.use_codex_login,
                 audio_output=voice.receive if voice else None,
             )
             if args.provider == "skydive"
             else VisionChat(timeout=args.vision_timeout),
             lookahead=args.lookahead,
+            monitor_seconds=args.monitor_seconds,
             settle_seconds=args.settle_seconds,
         ) as pi,
         serve(

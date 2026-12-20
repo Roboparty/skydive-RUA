@@ -325,6 +325,42 @@ The simulator owns the low-level adapter. Call `program.step(servo, scene, state
 
 Follow interpolates only the requested height and jaw opening while moving at the selected velocity. A cross latch lasts at most 60 ticks. Match and cross have bounded waits. No automatic grasp, lift, push strategy or home action is appended. Validate all platform-specific constraints before use. This example has only been exercised in simulation.
 
+### Continuous motion checks and streamed action segments
+
+Use `SegmentComposer` to generate one to four X5 primitives per invitation. The model receives new observations for each segment. An oversized program is rejected in full. A confirmed endpoint can release one buffered successor. A contact-dependent choice should wait for a fresh decision. A segment is the smallest dispatch unit. The Skydive data channel delivers whole commands and exposes no token deltas.
+
+```python
+from examples.composer import SegmentComposer, profile, segment_profile
+from examples.stream_control import ContinuousControl
+from rua import Policy
+
+backend = SegmentComposer(use_codex_login=True)
+with Policy(segment_profile(profile()), backend, lookahead=True,
+            monitor_seconds=2.0, settle_seconds=0.02) as policy:
+    policy.reset(goal)
+    loop = ContinuousControl(policy, kin.measured, kin.TABLE)
+    # Within your camera and executor loop, call these for every new image set.
+    loop.update(packet, images, status, captured=capture_monotonic)
+    action = policy.poll()
+    if action and policy.valid(action.id) and action.name == "run":
+        ops = backend.claim(action)
+        # Submit ops to the bounded simulator interpreter described above.
+```
+
+This fragment shows the camera side. Continue running the simulator and check valid every tick. Use the endpoint packet below plus `n` for the integer tick, `stamp` for increasing simulator-side monotonic seconds and `ack` for a receipt dictionary or null. An acknowledgement carries id, result and optional detail. The helper submits images, handles matching receipts and offers safe predictions automatically. Do not acknowledge the same movement through another path. Handle done, rejection and cancellation separately. Recreate the helper on reset.
+
+Motion checks request a visual reinspection only on new locally transmitted panels during motion. The only allowed intervention is cancellation. Monitoring cannot start a move or extend a lease. Disable it by omitting `monitor_seconds`. It requires a direct streaming backend and can consume extra service quota.
+
+The HTTP variant uses the same local bearer token setup described above.
+
+```sh
+rua serve x5 --provider skydive --use-codex-login --goal "Stack the blocks" --segments --lookahead --monitor-seconds 2
+```
+
+The action response includes `ops` for a run. HTTP executors supply `predict` and `ack` with measured endpoint verification. The x5 profile uses head, left and right cameras. No robot drivers are included.
+
+For SDKs exposing text deltas, `DeltaComposer(generate)` accepts a callable with task, turn and panel arguments. Yield text chunks containing one compact JSON line per request. The adapter closes the iterator at the first complete line, validates the full segment and discards malformed records. Set an SDK deadline. This callback uses still images and supports lookahead. Use it without the video-only motion check option.
+
 ### Overlap two batches and track a moving surface
 
 This opt-in simulation example has three modes. Use the original Composer with
