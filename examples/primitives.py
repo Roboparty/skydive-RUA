@@ -92,9 +92,12 @@ def follow_samples(start, velocity, height, ticks, gap, desired):
 
 
 class Program:
-    def __init__(self, ops, *, optimize_parameters=False, history=None):
+    def __init__(self, ops, *, optimize_parameters=False, history=None, feedback=None):
         if history is not None and optimize_parameters:
             raise ValueError("choose either live tracking or numerical refinement")
+        if feedback is not None and optimize_parameters:
+            raise ValueError("feedback already selects motion candidates")
+        self.feedback = feedback
         self.history = history
         self.tracking_log = {}
         self.optimize_parameters = optimize_parameters
@@ -104,6 +107,7 @@ class Program:
         self.current = None
         self.start = None
         self.events = []
+        self.checked_index = 0
         self.last_tick = -1
 
     @property
@@ -134,6 +138,9 @@ class Program:
                 if event:
                     self.tracking_log[t] = event
             return False
+        if self.feedback is not None and self.checked_index < self.index:
+            self.checked_index = self.index
+            self.feedback.completed(s, state, kin, self.current)
         if self.index == len(self.ops):
             return True
         original = self.ops[self.index]
@@ -173,6 +180,8 @@ class Program:
                 or m["score"] < 0.73
                 or abs(m["xy"][0]) > 0.5
             ):
+                if self.feedback is not None and t - self.start >= 120:
+                    raise ValueError("no match yet; observe again before interception")
                 if t - self.start > 490:
                     raise ValueError("no confident visible match")
                 return False
@@ -194,7 +203,11 @@ class Program:
             elif not 0 <= t - last <= 8 or not 0.001 < np.linalg.norm(v) < 0.008:
                 raise ValueError("stale or uncertain velocity")
             xy = xy + v * (t - last)
-            if op == "lead":
+            if op == "lead" and self.feedback is not None:
+                self.feedback.intercept(
+                    s, state, kin, scene, t, args[0], self.ops[self.index + 1 :]
+                )
+            elif op == "lead":
                 if abs(v[0]) < 0.001:
                     raise ValueError("no X velocity")
                 dt = (args[0] * 0.001 - xy[0]) / v[0]
@@ -237,6 +250,14 @@ class Program:
                 prev = q.copy()
                 before = p.copy()
                 path = []
+                if self.feedback is not None:
+                    from .physics import tracking_segment
+
+                    tuned = tracking_segment(
+                        row, start[2] * 1000, v * 1000, scene.target_height
+                    )
+                    self.feedback.note("follow", requested=row, tuned=tuned)
+                    args = tuned[1:]
                 for point, gap in follow_samples(
                     start, v, *args[:2], float(s.cmd[jaw][0]), args[2]
                 ):
@@ -264,7 +285,19 @@ class Program:
             if not s.side:
                 raise ValueError("select arm")
             _, p, _ = measured(state, s.side)
-            if op == "z":
+            if self.feedback is not None:
+                self.feedback.move(
+                    s,
+                    state,
+                    kin,
+                    scene,
+                    self.history,
+                    self.index,
+                    row,
+                    t,
+                    self.ops[self.index + 1 :],
+                )
+            elif op == "z":
                 if abs((p[2] - TABLE) * 1000 - args[0]) > 1.5:
                     s.start(state, "target_z", None, args[0])
             else:

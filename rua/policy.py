@@ -456,6 +456,9 @@ class Policy:
             self.valid(action_id)
             a = self.executing
             self.accepted[a.id] = (result, detail)
+            notify = getattr(self.backend, "receipt", None)
+            if notify is not None:
+                notify(a.id, "cancelled" if self.revoked else result, detail)
             if result == "completed" and not self.revoked:
                 self.last_success += 1
             self.previous = f"{a.name}: {result} {detail}".strip()

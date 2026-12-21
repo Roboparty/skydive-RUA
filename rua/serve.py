@@ -211,6 +211,11 @@ def main(argv=None):
         action="store_true",
         help="Use the X5 short program profile and return ops",
     )
+    ap.add_argument(
+        "--recover",
+        action="store_true",
+        help="Replan failed segments on new observations. Requires --segments",
+    )
     ap.add_argument("--settle-seconds", type=float, default=0.16)
     ap.add_argument("--goal", required=True)
     ap.add_argument("--port", type=int, default=0)
@@ -222,6 +227,8 @@ def main(argv=None):
         help="accept reset after each finished episode",
     )
     args = ap.parse_args(argv)
+    if args.recover and not args.segments:
+        ap.error("--recover requires --segments")
     if args.segments and str(args.profile) == "x5":
         from examples.composer import profile
 
@@ -230,11 +237,11 @@ def main(argv=None):
         cfg = parsed_profile(json.loads(args.profile.read_text(encoding="utf-8-sig")))
     backend_type = Skydive
     if args.segments:
-        from examples.composer import SegmentComposer, segment_profile
+        from examples.composer import RecoveryComposer, SegmentComposer, segment_profile
 
         if args.provider != "skydive":
             ap.error("--segments requires Skydive")
-        backend_type = SegmentComposer
+        backend_type = RecoveryComposer if args.recover else SegmentComposer
         cfg = segment_profile(cfg)
     voice = None
     if args.headset:

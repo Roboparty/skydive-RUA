@@ -361,6 +361,42 @@ The action response includes `ops` for a run. HTTP executors supply `predict` an
 
 For SDKs exposing text deltas, `DeltaComposer(generate)` accepts a callable with task, turn and panel arguments. Yield text chunks containing one compact JSON line per request. The adapter closes the iterator at the first complete line, validates the full segment and discards malformed records. Set an SDK deadline. This callback uses still images and supports lookahead. Use it without the video-only motion check option.
 
+### Reachability, contact and replanning
+
+Use `RecoveryComposer` instead of `SegmentComposer` to request a changed plan after a failed, rejected or cancelled segment. The backend remembers only the claimed segment for the current session. `Policy.feedback` notifies it after checking the action ID. A repeated failed segment is rejected, except a single `match` that can become valid on a later frame. `rua serve x5 --provider skydive --segments --recover --lookahead` enables this planning path for the authenticated loopback API. The simulator must still implement motion and return measured feedback.
+
+For the X5 simulator adapter, create one `Feedback` and one `TargetHistory` per episode. Run the following in the existing executor, keeping the servo tick independent of model latency.
+
+```python
+from examples.feedback import Feedback
+from examples.tracking import TargetHistory
+from examples.primitives import Program
+
+feedback, history = Feedback(), TargetHistory()
+
+# Every tick, after updating the calibrated scene from current RGB-D
+history.observe(scene, tick)
+feedback.observe(scene, tick, depth)
+if servo.side and new_wrist_frame:
+    feedback.wrist(servo.side, wrist_image, state, kin)
+
+# Once for a newly dispatched run
+ops = backend.claim(action)
+program = Program(ops, history=history, feedback=feedback)
+history.begin(program.ops, action.frame, kin.world, scene.eye, kin.TABLE)
+
+# On every active tick, after verifying tracking, collision limits and the lease
+finished = program.step(servo, scene, state, tick, kin)
+status = feedback.status(servo.side, scene)
+events = feedback.drain()
+```
+
+Here depth is optical-axis depth in metres, sampled on the same tick, and wrist_image is the current 640 × 480 RGB PIL image for the selected arm. Append status to the observation. On a planning exception stop the simulator, clear remaining setpoints and discard the whole unexecuted suffix. Use `feedback.failed(error)` to obtain a short hint and include it and the reason in the failed receipt. A fresh observation is required before replanning. Do not retry the failed program locally. The adapter remains responsible for validating and applying each setpoint, stopping on tracking errors or revocation, and acknowledging each segment exactly once.
+
+The planner checks horizontal paths before publishing them. A failed high transit can use a lower approach with the jaw open and no recorded grasp. An upward clearance move can be shortened when unloaded. Before an explicit open, a recent unique support can raise the release point by at most 25 mm. The velocity estimate uses recent samples of the same visual track. Interception checks arrival time and downstream reach. A matching wait times out after 120 simulation ticks when this option is enabled. A model can then request a new observation and another match. Timing remains subject to the wall-clock lease.
+
+These are simulation heuristics. Jaw opening, lift travel and wrist features estimate contact and can disagree. Wrist motion alone does not establish loss. No force measurement, collision certificate or physical success is inferred. The task judge stays separate. Use the original program without feedback to reproduce the previous execution path.
+
 ### Overlap two batches and track a moving surface
 
 This opt-in simulation example has three modes. Use the original Composer with

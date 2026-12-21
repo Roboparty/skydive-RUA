@@ -153,3 +153,67 @@ class DeltaComposer(_Programs, VisionCallback):
             close = getattr(stream, "close", None)
             if close:
                 close()
+
+
+class RecoveryComposer(SegmentComposer):
+    """Request a revised short segment after a failed or rejected movement."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.active_program = None
+        self.failure = None
+        self.bad_record = False
+
+    def connect(self, task, epoch, log):
+        self.active_program = self.failure = None
+        self.bad_record = False
+        super().connect(task, epoch, log)
+
+    def claim(self, action):
+        ops = super().claim(action)
+        self.active_program = action.id, ops
+        return ops
+
+    def receipt(self, action_id, result, detail):
+        if not self.active_program or self.active_program[0] != action_id:
+            return
+        _, ops = self.active_program
+        self.active_program = None
+        self.failure = None
+        if result in ("failed", "rejected", "cancelled"):
+            self.failure = ops, str(detail)[:140]
+
+    def post(self, ev):
+        if isinstance(ev, Command) and ev.epoch == self.epoch:
+            try:
+                ops = parse(ev.payload)
+            except (ValueError, TypeError, RecursionError):
+                ops = None
+            failure = self.failure
+            if ops and failure and failure[0] == ops and ops != (("match",),):
+                self.log("repeat_rejected", ticket=ev.ticket)
+                ev = replace(ev, payload="{}")
+                self.bad_record = True
+            elif ops is not None:
+                self.bad_record = len(ops) > self.segment_size
+        super().post(ev)
+
+    def ask(self, ticket, text, im):
+        if ticket >= 0:
+            failure = self.failure
+            if failure:
+                ops, reason = failure
+                text += (
+                    f" Replan from current observation. Failed segment {ops!r}. "
+                    f"Receipt: {reason}. Change the plan; do not repeat it."
+                )
+                self.log("replan_requested", ticket=ticket)
+            if self.bad_record:
+                text += ' Use {"action":"run","ops":[...]} with 1-4 valid operations.'
+            text += (
+                " For lifts allow extra clearance. After a collapsed grip reopen and recenter. "
+                "For moving targets prepare the downstream arm open, pointing down at 70mm "
+                "before match. Lead while there is time. Group cross with follow to descend, "
+                "close and lift in sync. Reobserve after a missed crossing."
+            )
+        super().ask(ticket, text, im)

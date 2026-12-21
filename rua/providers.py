@@ -78,6 +78,9 @@ class Backend:
     def ask(self, ticket, text, im):
         raise NotImplementedError
 
+    def receipt(self, action_id, result, detail):
+        """Optional, nonblocking local update for an accepted executor receipt."""
+
     def close(self):
         pass
 
